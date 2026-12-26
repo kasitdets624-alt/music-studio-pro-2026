@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Music Studio Pro 2026 — 48 kHz / 24-bit · Multitrack DAW · Vocal / FX / Mastering / 3D Atmos</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23f97316'/><circle cx='16' cy='16' r='8' fill='none' stroke='%23090a0e' stroke-width='2.5'/><circle cx='16' cy='16' r='3' fill='%23090a0e'/></svg>" />
+  <link rel="stylesheet" href="./app.css?v=my47undt" />
+</head>
+<body>
+  <div class="daw-shell" id="daw-shell">
+    <!-- Top Transport Header -->
+    <header class="topbar">
+      <div class="tb-left">
+        <button id="sidebar-toggle" class="icon-btn" type="button" title="ซ่อน/แสดงแผงด้านข้าง" aria-label="สลับแผงด้านข้าง">☰</button>
+        <div class="brand-mark" aria-hidden="true">SP</div>
+        <div class="proj-meta">
+          <input id="song-title-input" class="proj-title-input" type="text" value="2026 Modern R&B" aria-label="ชื่อโปรเจกต์" />
+          <div class="proj-sub">
+            <span id="status-pill" class="pill loading">กำลังโหลดเอนจิน 48 kHz...</span>
+            <span id="bitrate-pill" class="pill spec">48 kHz · 24-bit · 2,304 kbps</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="tb-center">
+        <div class="transport-group">
+          <button id="undo-btn" class="tr-btn" type="button" title="เลิกทำ (Ctrl+Z)" disabled>↶</button>
+          <button id="redo-btn" class="tr-btn" type="button" title="ทำซ้ำ (Ctrl+Shift+Z)" disabled>↷</button>
+          <button id="rw-btn" class="tr-btn" type="button" title="กลับจุดเริ่มต้น" disabled>⏮</button>
+          <button id="play-btn" class="tr-btn play" type="button" disabled>▶ เล่น</button>
+          <button id="rec-btn" class="tr-btn rec" type="button" title="บันทึกสด (MIDI / Pads / Keys)" disabled>●</button>
+          <button id="stop-btn" class="tr-btn" type="button" title="หยุด" disabled>■</button>
+          <button id="loop-btn" class="tr-btn toggle on" type="button" title="วนซ้ำ">↻</button>
+          <button id="metro-btn" class="tr-btn toggle" type="button" title="เมโทรนอม (Metronome)">⏱</button>
+        </div>
+
+        <div class="lcd-bar">
+          <div class="lcd-cell">
+            <span class="lcd-lbl">BAR</span>
+            <strong id="bar-readout" class="lcd-val">01:1</strong>
+          </div>
+          <div class="lcd-cell">
+            <span class="lcd-lbl">TIME</span>
+            <strong id="time-readout" class="lcd-val">0:00 / 0:00</strong>
+          </div>
+          <div class="lcd-cell compact">
+            <label class="lcd-lbl" for="bpm-input">BPM</label>
+            <input id="bpm-input" class="lcd-input" type="number" min="60" max="180" value="94" />
+          </div>
+          <div class="lcd-cell compact">
+            <label class="lcd-lbl" for="timesig-select">SIG</label>
+            <select id="timesig-select" class="lcd-select">
+              <option value="4/4" selected>4/4</option>
+              <option value="3/4">3/4</option>
+              <option value="6/8">6/8</option>
+            </select>
+          </div>
+          <div class="lcd-cell compact">
+            <label class="lcd-lbl" for="key-select">KEY</label>
+            <select id="key-select" class="lcd-select"></select>
+          </div>
+        </div>
+
+        <div class="now-tags">
+          <span id="cur-section-badge" class="tag sec">Intro</span>
+          <span id="cur-chord-badge" class="tag chord">-</span>
+        </div>
+      </div>
+
+      <div class="tb-right">
+        <div class="tb-vu" title="Master L/R VU">
+          <div class="tb-vu-track"><div id="tb-vu-l" class="tb-vu-fill"></div></div>
+          <div class="tb-vu-track"><div id="tb-vu-r" class="tb-vu-fill"></div></div>
+        </div>
+        <button id="ref-ab-top-btn" class="btn ghost small hidden" type="button" title="สลับฟัง Mix vs Reference Track">Ref: A</button>
+        <button id="test-sound-btn" class="btn ghost small" type="button" title="ทดสอบลำโพง / ปลดล็อกเสียงเบราว์เซอร์">🔊 เทสเสียง</button>
+        <button id="layout-quick-btn" class="btn ghost small" type="button" title="คลิกสลับมิติเสียง">2.0 M/S</button>
+        <button id="export-open-btn" class="btn primary small" type="button" disabled>Export Studio</button>
+      </div>
+    </header>
+
+    <!-- Loading Progress Bar -->
+    <div id="load-banner" class="load-banner">
+      <div class="load-row">
+        <span id="load-text">กำลังโหลดคลังเสียงจริง (MuseScore_General.sf3 @ 48 kHz)...</span>
+        <span id="load-pct">0%</span>
+      </div>
+      <div class="progress-track"><div id="load-bar" class="progress-fill"></div></div>
+    </div>
+
+    <!-- Main DAW Body -->
+    <div class="daw-body">
+      <!-- Left Collapsible Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="side-tabs" role="tablist">
+          <button type="button" class="side-tab active" data-side="create" role="tab" aria-selected="true">สร้างเพลง</button>
+          <button type="button" class="side-tab" data-side="library" role="tab" aria-selected="false">คลังเพลง</button>
+          <button type="button" class="side-tab" data-side="inspector" role="tab" aria-selected="false">ปรับแต่ง</button>
+        </div>
+
+        <!-- Tab 1: Create / Suno-style Prompt -->
+        <div id="side-create" class="side-pane active">
+          <div class="field-blk">
+            <label class="blk-lbl" for="prompt-input">พิมพ์โจทย์เพลง 2026 (ไทย / อังกฤษ)</label>
+            <textarea id="prompt-input" rows="2" placeholder="เช่น T-Pop 112 bpm อบอุ่น · Dark Trap 808 ดาร์ก · UK Garage 132 bpm ไม่มีลีด..."></textarea>
+            <div class="chip-row" id="prompt-chips"></div>
+          </div>
+
+          <div class="field-blk">
+            <div class="blk-lbl">แนวเพลงร่วมสมัย 2026 (8 แนว · 4 สเต็มจริง SF3)</div>
+            <div id="genre-cards" class="genre-cards"></div>
+          </div>
+
+          <div class="field-blk">
+            <div class="blk-lbl">อารมณ์ &amp; ข้อจำกัด (Mood / Negative)</div>
+            <div id="mood-chips" class="mood-chips"></div>
+          </div>
+
+          <div class="seed-bar">
+            <div class="seed-field">
+              <label class="blk-lbl" for="seed-input">Seed</label>
+              <input id="seed-input" type="number" min="1" max="999999" value="2026" />
+            </div>
+            <button id="rand-seed-btn" class="btn ghost small" type="button">สุ่ม</button>
+          </div>
+
+          <div class="create-ctas">
+            <button id="gen-btn" class="btn primary full" type="button">✨ แต่งเพลง 2026</button>
+            <button id="remix-btn" class="btn ghost full small" type="button">↻ สร้างเวอร์ชันอื่น (Variation)</button>
+          </div>
+          <p id="stem-status" class="side-status">พร้อมสร้างเพลง</p>
+        </div>
+
+        <!-- Tab 2: Library / Takes & Saved Projects -->
+        <div id="side-library" class="side-pane">
+          <div class="lib-head">
+            <span class="blk-lbl">เทค &amp; เพลงที่บันทึกไว้ในเครื่อง</span>
+            <button id="save-proj-btn" class="btn ghost small" type="button">บันทึกเทคนี้</button>
+          </div>
+          <div id="library-list" class="library-list"></div>
+        </div>
+
+        <!-- Tab 3: Track Inspector -->
+        <div id="side-inspector" class="side-pane">
+          <div id="inspector-content" class="inspector-content"></div>
+        </div>
+      </aside>
+
+      <!-- Main Workspace (Timeline + Bottom Dock) -->
+      <main class="workspace">
+        <section class="timeline-card" aria-label="ไทม์ไลน์แทร็กเพลง">
+          <div id="timeline-root"></div>
+        </section>
+
+        <section class="dock-card" aria-label="แผงควบคุมสตูดิโอ">
+          <div class="dock-tabs" role="tablist">
+            <button type="button" class="dock-tab active" data-dock="mixer" role="tab" aria-selected="true">Mixer &amp; Buses</button>
+            <button type="button" class="dock-tab" data-dock="fxeq" role="tab" aria-selected="false">EQ &amp; FX Rack</button>
+            <button type="button" class="dock-tab" data-dock="vocal" role="tab" aria-selected="false">Vocal &amp; Sample</button>
+            <button type="button" class="dock-tab" data-dock="spatial" role="tab" aria-selected="false">3D Atmos</button>
+            <button type="button" class="dock-tab" data-dock="editor" role="tab" aria-selected="false">Piano Roll</button>
+            <button type="button" class="dock-tab" data-dock="pads" role="tab" aria-selected="false">Live Pads &amp; MIDI</button>
+            <span id="dock-loop-pill" class="dock-loop-pill hidden">Looping</span>
+          </div>
+
+          <div class="dock-body">
+            <div id="dock-mixer" class="dock-pane active"></div>
+            <div id="dock-fxeq" class="dock-pane"></div>
+            <div id="dock-vocal" class="dock-pane"></div>
+            <div id="dock-spatial" class="dock-pane"></div>
+            <div id="dock-editor" class="dock-pane"></div>
+            <div id="dock-pads" class="dock-pane"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Export & Release Studio Modal -->
+  <div id="export-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="exp-title">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="exp-title">Release &amp; Export Studio — 48 kHz High-Res</h2>
+          <p class="modal-sub">WAV · MP3 (320k + ID3v2) · FLAC (Lossless) · ZIP All Stems · Visualizer Video (.WebM)</p>
+        </div>
+        <button id="export-close-btn" class="icon-btn" type="button" aria-label="ปิด">✕</button>
+      </div>
+
+      <div class="exp-release-grid">
+        <!-- Left: Cover Art & Metadata -->
+        <div class="exp-cover-col">
+          <canvas id="exp-cover-canvas" width="1080" height="1080" class="exp-cover-preview"></canvas>
+          <div class="exp-cover-btns">
+            <input id="exp-cover-file" type="file" accept="image/*" class="hidden" />
+            <button id="exp-cover-upload-btn" class="btn ghost tiny" type="button">⬆ อัปโหลดปก</button>
+            <button id="exp-cover-gen-btn" class="btn ghost tiny" type="button">✨ สุ่มปกใหม่</button>
+          </div>
+          <div class="exp-meta-fields">
+            <input id="exp-meta-title" type="text" placeholder="Track Title" aria-label="Track Title" />
+            <input id="exp-meta-artist" type="text" value="Music Studio Pro 2026" placeholder="Artist Name" aria-label="Artist Name" />
+            <div class="exp-meta-row2">
+              <input id="exp-meta-album" type="text" value="2026 Studio Sessions" placeholder="Album" aria-label="Album" />
+              <input id="exp-meta-year" type="number" value="2026" min="1950" max="2099" aria-label="Year" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Audio Format, Mastering Target, Stems ZIP & Visualizer Video -->
+        <div class="exp-opts-col">
+          <div class="modal-grid">
+            <label class="field-blk">
+              <span class="blk-lbl">มิติเสียง (Spatial Layout)</span>
+              <select id="exp-layout">
+                <option value="2.0" selected>2.0 Stereo (Mid/Side · &lt;130Hz Mono)</option>
+                <option value="binaural">3D Binaural (Atmos Headphones)</option>
+                <option value="5.1">5.1 Surround (6 Ch SMPTE)</option>
+                <option value="7.1">7.1 Surround (8 Ch Atmos Bed)</option>
+              </select>
+            </label>
+
+            <label class="field-blk">
+              <span class="blk-lbl">Mastering Target Preset</span>
+              <select id="exp-master-preset">
+                <option value="spotify" selected>Spotify (−14 LUFS · −1.0 dBTP)</option>
+                <option value="apple">Apple Music (−16 LUFS · −1.0 dBTP)</option>
+                <option value="club">Club / DJ (−8 LUFS · −0.5 dBTP)</option>
+                <option value="atmos">Dolby Atmos (−18 LUFS · −1.0 dBTP)</option>
+              </select>
+            </label>
+
+            <label class="field-blk">
+              <span class="blk-lbl">WAV / FLAC Bit Depth</span>
+              <select id="exp-bitdepth">
+                <option value="24" selected>24-bit PCM (Studio / Atmos Std)</option>
+                <option value="32">32-bit IEEE Float (WAV Mastering)</option>
+                <option value="16">16-bit PCM (CD / Streaming)</option>
+              </select>
+            </label>
+
+            <label class="field-blk">
+              <span class="blk-lbl">Video Visualizer Aspect</span>
+              <select id="exp-vid-aspect">
+                <option value="16:9" selected>16:9 YouTube (1280×720)</option>
+                <option value="1:1">1:1 Square Feed (1080×1080)</option>
+                <option value="9:16">9:16 TikTok / Reels (720×1280)</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="exp-spec-summary" class="exp-summary">48 kHz · 24-bit · 2 ch · 2,304 kbps · Spotify (−14 LUFS)</div>
+
+          <div class="modal-actions">
+            <div class="exp-fmt-row">
+              <button id="exp-master-btn" class="btn primary small" type="button">⬇ .WAV Master</button>
+              <button id="exp-mp3-btn" class="btn primary small" type="button">⬇ .MP3 (320k + ปก)</button>
+              <button id="exp-flac-btn" class="btn primary small" type="button">⬇ .FLAC Lossless</button>
+            </div>
+
+            <div class="exp-stem-row">
+              <select id="exp-stem-sel"></select>
+              <button id="exp-stem-btn" class="btn ghost small" type="button">Export แทร็กเดียว</button>
+              <button id="exp-zip-btn" class="btn ghost small" type="button">📦 ZIP All Stems</button>
+            </div>
+
+            <div class="exp-vid-row">
+              <select id="exp-vid-dur" class="ed-select tiny">
+                <option value="10">Video 10s Teaser</option>
+                <option value="15" selected>Video 15s Hook</option>
+                <option value="30">Video 30s Preview</option>
+                <option value="full">Full Song Video</option>
+              </select>
+              <button id="exp-vid-btn" class="btn ghost small" type="button">🎬 Export Visualizer Video (.WebM)</button>
+            </div>
+
+            <div class="exp-other-row">
+              <button id="exp-mid-btn" class="btn ghost small" type="button">ดาวน์โหลด .MID รวม</button>
+              <button id="exp-json-btn" class="btn ghost small" type="button">บันทึกข้อมูล .JSON</button>
+            </div>
+          </div>
+
+          <div id="exp-stats-box" class="exp-stats hidden"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js?v=my47undt"></script>
+</body>
+</html>
