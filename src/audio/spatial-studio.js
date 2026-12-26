@@ -512,7 +512,7 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
 
     const sat = ctx.createWaveShaper();
     sat.curve = makeWarmSatCurve(1.18, 0.08);
-    sat.oversample = "4x";
+    sat.oversample = isOffline ? "4x" : "none";
 
     const limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = mPreset.truePeakDb - 1.2;
@@ -648,9 +648,9 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     attach2ChMaster(merge);
   } else if (layout === "binaural") {
     const binSum = ctx.createGain();
-    const mkHrtfNode = (x, y, z, rolloff = 0.72) => {
+    const mkHrtfNode = (x, y, z, rolloff = 0.72, model = "HRTF") => {
       const p = ctx.createPanner();
-      p.panningModel = "HRTF";
+      p.panningModel = model;
       p.distanceModel = "inverse";
       p.refDistance = 1.1;
       p.maxDistance = 24;
@@ -662,12 +662,13 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
       return p;
     };
 
+    // Use lightweight equalpower for stereo bed/reverb panners, reserving HRTF for foreground 3D orbiting objects (arp & fx)
     const routeStereoHRTF = (srcNode, posL, posR, gainMul = 1.0) => {
       const g = ctx.createGain();
       g.gain.value = gainMul;
       const sp = ctx.createChannelSplitter(2);
-      const pL = mkHrtfNode(...posL);
-      const pR = mkHrtfNode(...posR);
+      const pL = mkHrtfNode(...posL, 0.72, "equalpower");
+      const pR = mkHrtfNode(...posR, 0.72, "equalpower");
       srcNode.connect(g);
       g.connect(sp);
       sp.connect(pL, 0);
@@ -948,9 +949,12 @@ export class SpatialStudioController {
 
     // Reference Track A/B Comparison
     this.refTrack = null;
+    this._compatAudio = null;
+    this._compatUrl = null;
+    this._stallRetried = false;
 
     this.settings = {
-      layout: "binaural",
+      layout: "2.0",
       bitDepth: 24,
       sidechainAmount: 0.6,
       stereoWidth: 1.15,
@@ -1000,34 +1004,144 @@ export class SpatialStudioController {
     return ctx.state === "running";
   }
 
+  ensureStemBuffers() {
+    if (!this.ctx) return;
+    this.stemsBuffers = {
+      keys: makeBufferFromLR(this.ctx, this.rawStems.keysL, this.rawStems.keysR),
+      guitar: makeBufferFromLR(this.ctx, this.rawStems.gtrL, this.rawStems.gtrR),
+      strings: makeBufferFromLR(this.ctx, this.rawStems.strL, this.rawStems.strR),
+      drumsAcoustic: makeBufferFromLR(this.ctx, this.rawStems.drmL, this.rawStems.drmR),
+    };
+  }
+
+  async checkClockAdvancing(ms = 180) {
+    if (!this.ctx || this.ctx.state !== "running") return { advancing: false, delta: 0 };
+    const t0 = this.ctx.currentTime;
+    await new Promise((r) => setTimeout(r, ms));
+    const delta = +(this.ctx.currentTime - t0).toFixed(3);
+    return { advancing: delta > 0.015, delta };
+  }
+
+  async resetAudioContext() {
+    const wasPlaying = this.playing;
+    const atSec = wasPlaying ? this.getCurrentTime() : this.pauseOffset;
+    if (this.activeGraph) {
+      this.activeGraph.stop();
+      this.activeGraph = null;
+    }
+    this.playing = false;
+    if (this.ctx) {
+      try { await this.ctx.close(); } catch {}
+    }
+    this.ctx = null;
+    this.liveTriggerBus = null;
+    this.stemsBuffers = { keys: null, guitar: null, strings: null, drumsAcoustic: null };
+    this.ensureLiveContext();
+    const ok = await this.unlockAudio();
+    this.ensureStemBuffers();
+    if (wasPlaying && ok) {
+      await this.play(atSec);
+    }
+    return ok;
+  }
+
+  stopCompatAudio() {
+    if (this._compatAudio) {
+      try { this._compatAudio.pause(); } catch {}
+      this._compatAudio = null;
+    }
+    if (this._compatUrl) {
+      try { URL.revokeObjectURL(this._compatUrl); } catch {}
+      this._compatUrl = null;
+    }
+  }
+
+  async renderAndPlayHtmlAudio(maxSeconds = 30) {
+    this.stopCompatAudio();
+    const r = await this.renderExportWav({ layout: "2.0", bitDepth: 16, maxSeconds });
+    const url = URL.createObjectURL(r.blob);
+    const el = new Audio(url);
+    el.volume = Math.max(0, Math.min(1, this.settings.masterGainVal ?? 1));
+    el.loop = this.loop;
+    this._compatAudio = el;
+    this._compatUrl = url;
+    await el.play();
+    return { ok: true, durationSec: maxSeconds };
+  }
+
   async playTestTone() {
     const ok = await this.unlockAudio();
-    if (!this.ctx || !this.liveTriggerBus) {
-      return { ok: false, state: "none", sampleRate: 0 };
+    let webAudioAdvancing = false;
+    let delta = 0;
+
+    if (this.ctx && this.liveTriggerBus) {
+      const now = this.ctx.currentTime + 0.02;
+      const notes = [523.25, 659.25, 783.99]; // C5 - E5 - G5 warm chime
+      notes.forEach((hz, idx) => {
+        const t = now + idx * 0.09;
+        const osc = this.ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(hz, t);
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.32, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+        osc.connect(g);
+        g.connect(this.liveTriggerBus);
+        osc.start(t);
+        osc.stop(t + 0.58);
+      });
+      const clk = await this.checkClockAdvancing(220);
+      webAudioAdvancing = clk.advancing;
+      delta = clk.delta;
     }
-    const now = this.ctx.currentTime + 0.02;
-    const notes = [523.25, 659.25, 783.99]; // C5 - E5 - G5 warm chime
-    notes.forEach((hz, idx) => {
-      const t = now + idx * 0.09;
-      const osc = this.ctx.createOscillator();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(hz, t);
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.22, t + 0.015);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
-      osc.connect(g);
-      g.connect(this.liveTriggerBus);
-      osc.start(t);
-      osc.stop(t + 0.58);
-    });
-    return { ok, state: this.ctx.state, sampleRate: this.ctx.sampleRate };
+
+    // Dual-path HTML5 <audio> PCM WAV chime so user hears audio even if Web Audio thread is stalled
+    let htmlAudioOk = false;
+    try {
+      const sr = 48000;
+      const len = Math.floor(sr * 0.45);
+      const L = new Float32Array(len);
+      const R = new Float32Array(len);
+      const freqs = [523.25, 659.25, 783.99];
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        let s = 0;
+        for (let k = 0; k < freqs.length; k++) {
+          const dt = t - k * 0.06;
+          if (dt >= 0) {
+            const env = Math.min(1, dt / 0.01) * Math.exp(-dt * 7);
+            s += 0.16 * env * Math.sin(2 * Math.PI * freqs[k] * dt);
+          }
+        }
+        L[i] = s;
+        R[i] = s;
+      }
+      const wav = encodeWaveExtensible([L, R], sr, { bitDepth: 16, layout: "2.0" });
+      const blob = new Blob([wav], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      const aud = new Audio(url);
+      aud.volume = 0.7;
+      aud.addEventListener("ended", () => URL.revokeObjectURL(url), { once: true });
+      await aud.play();
+      htmlAudioOk = true;
+    } catch {
+      htmlAudioOk = false;
+    }
+
+    return {
+      ok: Boolean(ok || htmlAudioOk),
+      webAudioAdvancing,
+      htmlAudioOk,
+      delta,
+      state: this.ctx?.state || "none",
+      sampleRate: this.ctx?.sampleRate || 0,
+    };
   }
 
   async init(onProgress = () => {}) {
     if (this.workerReady) return;
-    this.ensureLiveContext();
-
+    // Strictly lazy AudioContext: NEVER instantiate AudioContext before a user gesture!
     return new Promise((resolve, reject) => {
       const workerUrl = new URL("./audio/stem-worker.js", import.meta.url);
       const sf3Url = new URL("./assets/MuseScore_General.sf3", import.meta.url).href;
@@ -1104,7 +1218,6 @@ export class SpatialStudioController {
       });
     });
 
-    this.ensureLiveContext();
     this.rawStems = {
       keysL: new Float32Array(res.keysL),
       keysR: new Float32Array(res.keysR),
@@ -1122,12 +1235,7 @@ export class SpatialStudioController {
       strings: new Float32Array(res.peaks.strings),
       drumsAcoustic: new Float32Array(res.peaks.drumsAcoustic || 0),
     };
-    this.stemsBuffers = {
-      keys: makeBufferFromLR(this.ctx, this.rawStems.keysL, this.rawStems.keysR),
-      guitar: makeBufferFromLR(this.ctx, this.rawStems.gtrL, this.rawStems.gtrR),
-      strings: makeBufferFromLR(this.ctx, this.rawStems.strL, this.rawStems.strR),
-      drumsAcoustic: makeBufferFromLR(this.ctx, this.rawStems.drmL, this.rawStems.drmR),
-    };
+    if (this.ctx) this.ensureStemBuffers();
     onStatus("พร้อมเล่น (48 kHz · 4 Real SF3 Stems + 3D Spatial + FX Rack)");
     if (this.playing) await this.play(this.getCurrentTime());
     else if (wasPlaying && preserveOverrides) await this.play(resumeAt);
@@ -1139,9 +1247,11 @@ export class SpatialStudioController {
   }
 
   async play(atSeconds = null) {
+    this.stopCompatAudio();
     this.ensureLiveContext();
     const unlocked = await this.unlockAudio();
     if (!this.currentSong || !this.ctx) return false;
+    if (!this.stemsBuffers.keys && this.rawStems.keysL) this.ensureStemBuffers();
     if (this.activeGraph) {
       this.activeGraph.stop();
       this.activeGraph = null;
@@ -1162,10 +1272,28 @@ export class SpatialStudioController {
     this.playStartedAtCtx = baseTime;
     this.pauseOffset = offset;
     this.playing = true;
+
+    // Auto-recover if real-time audio thread stalled (e.g. Brave + FxSound sandbox quirk)
+    if (unlocked && !this._stallRetried) {
+      const checkCtx = this.ctx;
+      const t0 = checkCtx.currentTime;
+      setTimeout(async () => {
+        if (!this.playing || this.ctx !== checkCtx) return;
+        if (checkCtx.currentTime <= t0 + 0.005) {
+          this._stallRetried = true;
+          try {
+            await this.resetAudioContext();
+          } finally {
+            setTimeout(() => { this._stallRetried = false; }, 1500);
+          }
+        }
+      }, 350);
+    }
     return unlocked;
   }
 
   pause() {
+    this.stopCompatAudio();
     if (!this.playing) return;
     this.pauseOffset = this.getCurrentTime();
     if (this.activeGraph) {
@@ -1176,6 +1304,7 @@ export class SpatialStudioController {
   }
 
   stop() {
+    this.stopCompatAudio();
     if (this.activeGraph) {
       this.activeGraph.stop();
       this.activeGraph = null;

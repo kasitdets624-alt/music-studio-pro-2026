@@ -25,7 +25,12 @@ await esbuild.build({
   logLevel: "info",
 });
 
-fs.copyFileSync(path.join(root, "src/index.html"), path.join(distDir, "index.html"));
+const buildId = Date.now().toString(36);
+const html = fs
+  .readFileSync(path.join(root, "src/index.html"), "utf8")
+  .replace('./app.css"', `./app.css?v=${buildId}"`)
+  .replace('./app.js"', `./app.js?v=${buildId}"`);
+fs.writeFileSync(path.join(distDir, "index.html"), html, "utf8");
 fs.copyFileSync(path.join(root, "assets/MuseScore_General.sf3"), path.join(distDir, "assets/MuseScore_General.sf3"));
 fs.writeFileSync(path.join(distDir, ".nojekyll"), "");
 

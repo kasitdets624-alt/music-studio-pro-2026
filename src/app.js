@@ -1006,28 +1006,49 @@ async function runRedo() {
       const ok = await studio.play();
       if (!ok || studio.ctx?.state !== "running") {
         els.statusPill.className = "pill err";
-        els.statusPill.textContent = "เสียงถูกบล็อก — กด 🔊 เทสเสียง หรือเช็กลำโพง";
-      } else if (studio.workerReady) {
-        els.statusPill.className = "pill ok";
-        els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
+        els.statusPill.textContent = "เสียงถูกบล็อก — กด 🔊 เทสเสียง หรือเช็ก Brave Shields";
       } else {
-        els.statusPill.className = "pill loading";
-        els.statusPill.textContent = "กำลังเล่นเสียง DSP สด · โหลด SF3 อยู่เบื้องหลัง...";
+        els.statusPill.className = studio.workerReady ? "pill ok" : "pill loading";
+        els.statusPill.textContent = studio.workerReady
+          ? "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW"
+          : "กำลังเล่นเสียง DSP สด · โหลด SF3 อยู่เบื้องหลัง...";
+        // Verify WebAudio clock actually advances; auto-fallback to HTML5 <audio> WAV if stalled!
+        const t0 = studio.ctx.currentTime;
+        setTimeout(async () => {
+          if (!studio.playing || !studio.ctx) return;
+          if (studio.ctx.currentTime <= t0 + 0.005) {
+            els.statusPill.className = "pill err";
+            els.statusPill.textContent = "⚠️ WebAudio ค้าง — ลองปิด Brave Shields หรือสลับลำโพง FxSound";
+            if (studio.workerReady) {
+              try {
+                await studio.renderAndPlayHtmlAudio(30);
+                els.stemStatus.textContent = "🔁 สลับเล่นผ่าน HTML5 <audio> WAV ชั่วคราว (30 วินาทีแรก)";
+              } catch {}
+            }
+          }
+        }, 700);
       }
     }
   });
   els.testSoundBtn?.addEventListener("click", async () => {
     const orig = els.testSoundBtn.textContent;
     const res = await studio.playTestTone();
-    els.stemStatus.textContent = res.ok
-      ? `🔊 เสียงออกปกติ (${res.sampleRate} Hz · ${res.state})`
-      : `⚠️ เบราว์เซอร์ยังบล็อกเสียง (${res.state}) — เช็กลำโพง/แท็บที่ปิดเสียง`;
-    els.testSoundBtn.textContent = res.ok ? "✓ มีเสียง" : "⚠️ ถูกบล็อก";
-    if (res.ok && studio.workerReady) {
-      els.statusPill.className = "pill ok";
-      els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
+    if (res.ok && res.webAudioAdvancing) {
+      els.stemStatus.textContent = `🔊 เสียงปกติ (WebAudio ${res.sampleRate}Hz · Δt=${res.delta}s)`;
+      els.testSoundBtn.textContent = "✓ มีเสียง";
+      if (studio.workerReady) {
+        els.statusPill.className = "pill ok";
+        els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
+      }
+    } else if (!res.webAudioAdvancing && res.htmlAudioOk) {
+      els.stemStatus.textContent = "⚠️ WebAudio ค้างในเบราว์เซอร์นี้ (แต่ <audio> ดัง) — กำลังรีเซ็ต AudioContext...";
+      els.testSoundBtn.textContent = "⚠️ รีเซ็ตเสียง";
+      await studio.resetAudioContext();
+    } else {
+      els.stemStatus.textContent = `⚠️ เบราว์เซอร์/ระบบบล็อกเสียง (${res.state}) — เช็ก Brave Shields / ลำโพง FxSound`;
+      els.testSoundBtn.textContent = "⚠️ ถูกบล็อก";
     }
-    setTimeout(() => { els.testSoundBtn.textContent = orig; }, 1800);
+    setTimeout(() => { els.testSoundBtn.textContent = orig; }, 2400);
   });
   els.recBtn.addEventListener("click", () => toggleLiveRec());
   els.stopBtn.addEventListener("click", () => {

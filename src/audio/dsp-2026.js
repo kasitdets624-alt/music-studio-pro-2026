@@ -68,8 +68,16 @@ export function makeMetallicHatBuffer(ctx, seconds = 0.65) {
   return buf;
 }
 
-/** สร้าง Impulse Response ของห้องเสียงจริง 3 ชั้นความลึก (Front-to-Back Depth): Plate / Room / Hall */
+/** สร้าง Impulse Response ของห้องเสียงจริง 3 ชั้นความลึก (Front-to-Back Depth): Plate / Room / Hall (cached per AudioContext) */
+const irCache = new WeakMap();
 export function createStudioIR(ctx, type = "room") {
+  let ctxMap = irCache.get(ctx);
+  if (!ctxMap) {
+    ctxMap = new Map();
+    irCache.set(ctx, ctxMap);
+  }
+  if (ctxMap.has(type)) return ctxMap.get(type);
+
   const sr = ctx.sampleRate;
   const spec =
     type === "plate"
@@ -95,6 +103,7 @@ export function createStudioIR(ctx, type = "room") {
       d[i] = lp * 0.35;
     }
   }
+  ctxMap.set(type, buf);
   return buf;
 }
 
