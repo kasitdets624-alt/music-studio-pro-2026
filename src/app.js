@@ -209,7 +209,11 @@ async function restoreSnapshot(snap) {
     snap.meta.guitarProg !== currentSong.meta.guitarProg ||
     snap.meta.stringsProg !== currentSong.meta.stringsProg ||
     snap.meta.keyModulation !== currentSong.meta.keyModulation ||
-    snap.meta.dropSilence !== currentSong.meta.dropSilence;
+    snap.meta.dropSilence !== currentSong.meta.dropSilence ||
+    snap.meta.tempoRamp !== currentSong.meta.tempoRamp ||
+    snap.meta.grooveFeel !== currentSong.meta.grooveFeel ||
+    JSON.stringify(snap.meta.sectionTemplates || []) !== JSON.stringify(currentSong.meta.sectionTemplates || []) ||
+    JSON.stringify(snap.meta.customChords || null) !== JSON.stringify(currentSong.meta.customChords || null);
 
   Object.assign(studio.settings, {
     masterPreset: snap.studioSettings.masterPreset,
@@ -685,11 +689,13 @@ async function generateAndLoad({ usePrompt = false } = {}) {
 async function reloadWithOverrides(patch, historyLabel = "Arrange Edit") {
   if (!currentSong) return;
   const m = currentSong.meta;
+  const nextKeyRoot = "keyRoot" in patch ? patch.keyRoot : m.keyRoot;
+  const nextBpm = "bpm" in patch ? patch.bpm : m.bpm;
   const song = compose2026Song({
     prompt: m.prompt,
     genreId: m.genreId,
-    keyRoot: m.keyRoot,
-    bpm: m.bpm,
+    keyRoot: nextKeyRoot,
+    bpm: nextBpm,
     seed: m.seed,
     overrides: {
       keysProg: m.keysProg,
@@ -1066,8 +1072,17 @@ async function runRedo() {
     els.seedInput.value = String(Math.floor(1000 + Math.random() * 90000));
     generateAndLoad();
   });
-  els.bpmInput.addEventListener("change", () => generateAndLoad());
-  els.keySelect.addEventListener("change", () => generateAndLoad());
+  els.bpmInput.addEventListener("change", () => {
+    const nextBpm = Math.max(60, Math.min(180, Number(els.bpmInput.value) || currentSong?.meta.bpm || 112));
+    if (currentSong) reloadWithOverrides({ bpm: nextBpm }, `BPM ${nextBpm}`);
+    else generateAndLoad();
+  });
+  els.keySelect.addEventListener("change", () => {
+    const raw = els.keySelect.value;
+    const nextKey = raw === "" ? null : Number(raw);
+    if (currentSong) reloadWithOverrides({ keyRoot: nextKey }, `Key ${raw === "" ? "AUTO" : NOTE_NAMES[nextKey]}`);
+    else generateAndLoad();
+  });
   els.timeSigSelect.addEventListener("change", () => reloadWithOverrides({ timeSignature: els.timeSigSelect.value }, `Time Sig ${els.timeSigSelect.value}`));
   els.songTitleInput.addEventListener("change", () => {
     if (currentSong) {

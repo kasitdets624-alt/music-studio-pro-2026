@@ -347,7 +347,7 @@ export function correctVocalPitchBuffer(
   }
 
   for (let i = 0; i < n; i++) {
-    out[i] = norm[i] > 1e-4 ? out[i] / norm[i] : samples[i];
+    out[i] = norm[i] > 1e-4 ? out[i] / Math.max(1.0, norm[i]) : 0;
   }
   return out;
 }

@@ -567,7 +567,8 @@ export function createDockViews({
     drumCard.className = "ed-card";
     const dTitle = document.createElement("div");
     dTitle.className = "dock-sub-lbl";
-    dTitle.textContent = "16-Step Drum Pattern (ห้องแรกของท่อนที่เลือก · คลิกเพื่อแก้สด)";
+    dTitle.id = "ed-drum-title";
+    dTitle.textContent = "Step Drum Pattern (ห้องแรกของท่อนที่เลือก · คลิกเพื่อแก้สด)";
     drumGridEl = document.createElement("div");
     drumGridEl.className = "ed-drum-grid";
     drumCard.append(dTitle, drumGridEl);
@@ -624,12 +625,16 @@ export function createDockViews({
 
     const sec = getActiveSection();
     if (!sec) return;
-    const stepSec = song.meta.secPerBar / 16;
+    const stepCount = song.meta.timeSignature === "3/4" || song.meta.timeSignature === "6/8" ? 12 : 16;
+    const dTitleEl = editorEl.querySelector("#ed-drum-title");
+    if (dTitleEl) dTitleEl.textContent = `${stepCount}-Step Drum Pattern (ห้องแรกของท่อนที่เลือก · คลิกเพื่อแก้สด)`;
+    const stepSec = song.meta.secPerBar / stepCount;
 
     drumGridEl.innerHTML = "";
     for (const dr of DRUM_ROWS) {
       const row = document.createElement("div");
       row.className = "ed-d-row";
+      row.style.gridTemplateColumns = `62px repeat(${stepCount}, 1fr)`;
       const lbl = document.createElement("button");
       lbl.type = "button";
       lbl.className = "ed-d-lbl";
@@ -637,7 +642,7 @@ export function createDockViews({
       lbl.addEventListener("click", () => studio.triggerLiveDrum(dr.id, 0.85));
       row.appendChild(lbl);
 
-      for (let st = 0; st < 16; st++) {
+      for (let st = 0; st < stepCount; st++) {
         const tTarget = sec.startSec + st * stepSec;
         const foundIdx = song.drums.findIndex(
           (ev) => ev.type === dr.id && Math.abs(ev.time - tTarget) < stepSec * 0.42,
@@ -655,7 +660,11 @@ export function createDockViews({
             btn.classList.remove("on");
           } else {
             song.drums.push({ type: dr.id, time: tTarget, vel: st % 4 === 0 ? 0.92 : 0.72, pan: dr.id === "chat" ? 0.22 : 0 });
-            if (dr.id === "kick") song.kickTimes.push(tTarget);
+            song.drums.sort((a, b) => a.time - b.time);
+            if (dr.id === "kick") {
+              song.kickTimes.push(tTarget);
+              song.kickTimes.sort((a, b) => a - b);
+            }
             btn.classList.add("on");
             studio.triggerLiveDrum(dr.id, 0.85);
           }

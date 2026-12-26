@@ -292,7 +292,16 @@ export function encodeFlacLossless(channels, sampleRate = 48000, { bitDepth = 16
   }
 
   // 3. Audio Frames
-  const srCode = sampleRate === 48000 ? 0x0a : sampleRate === 44100 ? 0x09 : 0x0d;
+  const srCode =
+    sampleRate === 48000
+      ? 0x0a
+      : sampleRate === 44100
+        ? 0x09
+        : sampleRate <= 65535
+          ? 0x0d
+          : sampleRate % 10 === 0 && sampleRate / 10 <= 65535
+            ? 0x0e
+            : 0x00;
   const bpsCode = bps === 24 ? 0x06 : 0x04;
   const chCode = (numCh - 1) & 0x0f;
   const bytesPerSample = bps === 24 ? 3 : 2;
@@ -305,7 +314,8 @@ export function encodeFlacLossless(channels, sampleRate = 48000, { bitDepth = 16
     const bsCode = isStandardBlock ? 0x0c : 0x07; // 0x0c = 4096, 0x07 = 16-bit (bs-1)
 
     const utf8FrameNo = encodeUtf8Number(frameIndex);
-    const headerMax = 4 + utf8FrameNo.length + (isStandardBlock ? 0 : 2) + (srCode === 0x0d ? 2 : 0) + 1;
+    const hasExtraSr = srCode === 0x0d || srCode === 0x0e;
+    const headerMax = 4 + utf8FrameNo.length + (isStandardBlock ? 0 : 2) + (hasExtraSr ? 2 : 0) + 1;
     const subframesLen = numCh * (1 + n * bytesPerSample);
     const frameBuf = new Uint8Array(headerMax + subframesLen + 2);
 
@@ -323,6 +333,10 @@ export function encodeFlacLossless(channels, sampleRate = 48000, { bitDepth = 16
     if (srCode === 0x0d) {
       frameBuf[p++] = (sampleRate >>> 8) & 0xff;
       frameBuf[p++] = sampleRate & 0xff;
+    } else if (srCode === 0x0e) {
+      const srDiv10 = Math.round(sampleRate / 10);
+      frameBuf[p++] = (srDiv10 >>> 8) & 0xff;
+      frameBuf[p++] = srDiv10 & 0xff;
     }
     frameBuf[p] = flacCrc8(frameBuf, 0, p);
     p++;

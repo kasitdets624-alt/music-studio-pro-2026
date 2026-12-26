@@ -773,11 +773,22 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     scheduleTransitions(ctx, stems.fx.rawIn, song.fx, startOffset, playBaseTime, stopList);
 
     if (isOffline) {
+      const chSplit = ctx.createChannelSplitter(numOut);
+      const chMerge = ctx.createChannelMerger(numOut);
+      merger.connect(chSplit);
+      for (let c = 0; c < numOut; c++) {
+        const lp = ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.Q.value = 0.85;
+        scheduleAutomationLane(lp.frequency, auto.filterCutoff, 19500, 140, 19500, startOffset, playBaseTime, true);
+        chSplit.connect(lp, c);
+        lp.connect(chMerge, 0, c);
+      }
       masterTrim = ctx.createGain();
       masterTrim.gain.value = 1.25 * masterGainVal;
       const sat = ctx.createWaveShaper();
       sat.curve = makeWarmSatCurve(1.15, 0.05);
-      merger.connect(sat);
+      chMerge.connect(sat);
       sat.connect(masterTrim);
       masterTrim.connect(ctx.destination);
     } else {
@@ -827,7 +838,8 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
         st.fxChain.applyLiveEq(ov.eqBands);
       }
       if (st.reverbBus !== "none") {
-        st.sendGain.gain.setTargetAtTime(muted ? 0 : (ov.wet ?? st.defaultWet), now, 0.02);
+        const baseWet = sm.id === "vocal" ? (ov.wet ?? vocalFx?.reverbThrow ?? st.defaultWet) : (ov.wet ?? st.defaultWet);
+        st.sendGain.gain.setTargetAtTime(muted ? 0 : baseWet, now, 0.02);
       }
 
       const defSp = meta.spatialMap[sm.id] || { x: 0, y: 0, z: -1 };
@@ -860,7 +872,8 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   const applyLiveGlobals = (g) => {
     const now = ctx.currentTime;
     if (masterTrim && typeof g.masterGainVal === "number") {
-      masterTrim.gain.setTargetAtTime(0.84 * g.masterGainVal, now, 0.015);
+      const presetTrim = mPreset.id === "club" ? 1.08 : mPreset.id === "atmos" ? 0.72 : mPreset.id === "apple" ? 0.78 : 0.84;
+      masterTrim.gain.setTargetAtTime(presetTrim * g.masterGainVal, now, 0.015);
     }
     if (typeof g.reverbDepth === "number") {
       const rv = Math.max(0, Math.min(1.6, g.reverbDepth));

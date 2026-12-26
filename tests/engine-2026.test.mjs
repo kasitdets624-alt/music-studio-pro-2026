@@ -333,3 +333,35 @@ test("Pillar 5: Quantizer (50-100%), MP3+ID3v2+Cover, Lossless FLAC (16/24-bit) 
   assert.equal(extracted["master.wav"].length, wav.length);
   assert.equal(new TextDecoder().decode(extracted["project.json"]), '{"ok":true}');
 });
+
+test("Regressions: TD-PSOLA octave-down harmony & FLAC 96 kHz srCode (0x0e)", () => {
+  const sr = 48000;
+  // 1. Octave-down (-7 diatonic steps in C major from A4=440Hz -> A3=220Hz) without spike/leak
+  const a4 = Float32Array.from({ length: sr }, (_, i) => 0.4 * Math.sin((2 * Math.PI * 440 * i) / sr));
+  const octDown = correctVocalPitchBuffer(a4, sr, 0, "major", { strength: 1.0, retuneSpeed: 0.95, harmonyScaleSteps: -7 });
+  const estDown = detectPitchYIN(octDown.subarray(Math.floor(sr * 0.3), Math.floor(sr * 0.3) + 2048), sr);
+  assert.ok(Math.abs(estDown.freq - 220) < 8, `Expected ~220 Hz octave-down harmony, got ${estDown.freq.toFixed(1)} Hz`);
+  let maxStep = 0;
+  for (let i = 1; i < octDown.length; i++) {
+    const d = Math.abs(octDown[i] - octDown[i - 1]);
+    if (d > maxStep) maxStep = d;
+  }
+  assert.ok(maxStep < 0.25, `Octave-down waveform had harsh spike: maxStep=${maxStep.toFixed(4)}`);
+
+  // 2. FLAC 96 kHz must use srCode 0x0e (rate/10 = 9600), not overflowing 0x0d
+  const n = 256;
+  const sig = Float32Array.from({ length: n }, (_, i) => 0.3 * Math.sin((2 * Math.PI * 1000 * i) / 96000));
+  const flac96 = encodeFlacLossless([sig, sig], 96000, { bitDepth: 16 });
+  // Find first frame sync 0xff 0xf8 after metadata blocks
+  let off = 4;
+  while (off < flac96.length) {
+    const hdr = flac96[off];
+    const isLast = (hdr & 0x80) !== 0;
+    const len = (flac96[off + 1] << 16) | (flac96[off + 2] << 8) | flac96[off + 3];
+    off += 4 + len;
+    if (isLast) break;
+  }
+  assert.equal(flac96[off], 0xff);
+  assert.equal(flac96[off + 1], 0xf8);
+  assert.equal(flac96[off + 2] & 0x0f, 0x0e, "96 kHz FLAC frame must use srCode 0x0e");
+});
