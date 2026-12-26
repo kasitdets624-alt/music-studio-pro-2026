@@ -1,0 +1,20 @@
+{
+  "name": "music-studio-pro-2026",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Music Studio Pro 2026 — 48kHz/24-bit Multitrack Web DAW with 3D Atmos / 5.1 / 7.1 Spatial Audio",
+  "scripts": {
+    "dev": "node tools/dev.mjs",
+    "build": "node tools/build.mjs",
+    "preview": "node tools/preview.mjs",
+    "test": "node --test tests/engine-2026.test.mjs",
+    "deploy": "node tools/deploy-pages.mjs"
+  },
+  "dependencies": {
+    "spessasynth_core": "4.4.15"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
