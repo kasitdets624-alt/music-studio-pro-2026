@@ -9,9 +9,12 @@
     "build": "node tools/build.mjs",
     "preview": "node tools/preview.mjs",
     "test": "node --test tests/engine-2026.test.mjs",
+    "test:e2e": "node tests/e2e-browser.mjs",
     "deploy": "node tools/deploy-pages.mjs"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "fflate": "^0.8.4",
     "spessasynth_core": "4.4.15"
   },
   "devDependencies": {

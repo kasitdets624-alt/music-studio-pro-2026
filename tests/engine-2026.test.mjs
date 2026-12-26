@@ -1,8 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { unzipSync } from "fflate";
+import { createStemsZip, encodeFlacLossless, encodeMp3WithId3 } from "../src/audio/encoders.js";
+import { applyMasteringTarget, createDefaultEqBands, evalBiquadMagnitudeDb } from "../src/audio/fx-rack.js";
+import { quantizeTime } from "../src/audio/midi-input.js";
+import {
+  correctVocalPitchBuffer,
+  detectPitchTimeline,
+  detectPitchYIN,
+  estimateAudioBpm,
+  midiToFreq,
+  snapMidiToScale,
+  suggestChordsForMelody,
+} from "../src/audio/pitch-engine.js";
 import { calcBitrateKbps, encodeWaveExtensible, measureMasteringStats, parseWaveHeader } from "../src/audio/wav-hires.js";
-import { compose2026Song, exportSongJson, parsePrompt2026, regenerateStem } from "../src/composer/composer-2026.js";
-import { GENRE_2026_LIST } from "../src/composer/genres-2026.js";
+import { SECTION_TEMPLATES, compose2026Song, exportSongJson, parsePrompt2026, regenerateStem } from "../src/composer/composer-2026.js";
+import { GENRE_2026_LIST, INSTRUMENT_PRESETS } from "../src/composer/genres-2026.js";
+import { createHistoryStack } from "../src/state/history.js";
 
 test("encodeWaveExtensible สร้าง Header 48 kHz / 24-bit / 2.0, 5.1, 7.1 ตามมาตรฐาน SMPTE ถูกต้อง", () => {
   const sr = 48000;
@@ -109,4 +123,213 @@ test("noLead / instrumental + regenerateStem + exportSongJson", () => {
   assert.equal(json.version, "2026.1");
   assert.equal(json.meta.genreId, "tpop-modern-2026");
   assert.ok(json.counts.drums > 200);
+});
+
+test("Pillar 1: YIN Pitch Detection, Key-Locked Auto-Tune, Hum-to-Melody + Chord Suggestion & BPM Estimator", () => {
+  const sr = 48000;
+  // 1. Single pitch YIN detection (A4 = 440 Hz)
+  const tone = Float32Array.from({ length: 2048 }, (_, i) => 0.45 * Math.sin((2 * Math.PI * 440 * i) / sr));
+  const est = detectPitchYIN(tone, sr);
+  assert.ok(Math.abs(est.freq - 440) < 2.0, `Expected ~440 Hz, got ${est.freq}`);
+  assert.ok(est.confidence > 0.9);
+
+  // Silent edge case
+  const silent = new Float32Array(2048);
+  const estSilent = detectPitchYIN(silent, sr);
+  assert.equal(estSilent.freq, 0);
+
+  // 2. Key-Locked Auto-Tune snaps detuned C#4+30c -> D4 in C major (or C4)
+  assert.equal(snapMidiToScale(61.3, 0, "major"), 62); // D4 in C major
+  const detunedHz = midiToFreq(69.32); // A4 sharp by 32 cents
+  const vocal = Float32Array.from({ length: sr }, (_, i) => 0.4 * Math.sin((2 * Math.PI * detunedHz * i) / sr));
+  const tuned = correctVocalPitchBuffer(vocal, sr, 0, "major", { strength: 1.0, retuneSpeed: 0.95 });
+  assert.equal(tuned.length, vocal.length);
+  const tunedEst = detectPitchYIN(tuned.subarray(sr * 0.4, sr * 0.4 + 2048), sr);
+  assert.ok(Math.abs(tunedEst.freq - 440) < Math.abs(detunedHz - 440), `Auto-tune should pull ${detunedHz.toFixed(1)}Hz closer to 440Hz, got ${tunedEst.freq.toFixed(1)}Hz`);
+
+  // 3. Hum-to-Melody (4 distinct notes: C4, E4, G4, A4) -> MIDI + Diatonic Chord Suggestion
+  const noteMidis = [60, 64, 67, 69];
+  const segLen = Math.floor(sr * 0.5);
+  const hum = new Float32Array(segLen * noteMidis.length);
+  for (let k = 0; k < noteMidis.length; k++) {
+    const hz = midiToFreq(noteMidis[k]);
+    for (let i = 0; i < segLen; i++) {
+      const env = Math.min(1, i / 400) * Math.min(1, (segLen - i) / 400);
+      hum[k * segLen + i] = 0.42 * env * Math.sin((2 * Math.PI * hz * i) / sr);
+    }
+  }
+  const detected = detectPitchTimeline(hum, sr, { keyRoot: 0, scale: "major", bpm: 120, quantize: true });
+  assert.ok(detected.length >= 4, `Expected >=4 hum notes, got ${detected.length}`);
+  const chords = suggestChordsForMelody(detected, 0, "major", 2.0, 4);
+  assert.ok(chords.length >= 1);
+  assert.ok(chords[0].symbol.length > 0);
+
+  // Empty audio edge case
+  assert.deepEqual(detectPitchTimeline(new Float32Array(0), sr), []);
+
+  // 4. BPM Estimator on 120 BPM pulse train (0.5s beat interval)
+  const clickTrack = new Float32Array(sr * 6);
+  for (let b = 0; b < 12; b++) {
+    const start = Math.floor(b * 0.5 * sr);
+    for (let i = 0; i < 600 && start + i < clickTrack.length; i++) {
+      clickTrack[start + i] = Math.exp(-i / 140) * Math.sin((2 * Math.PI * 120 * i) / sr);
+    }
+  }
+  const estBpm = estimateAudioBpm(clickTrack, sr);
+  assert.ok(Math.abs(estBpm - 120) <= 3, `Expected ~120 BPM, got ${estBpm}`);
+});
+
+test("Pillar 2 & 3: Arranger (3/4, 6/8, Drop Silence, Key Mod +2, Tempo Ramp, Custom Sections), Groove, SF3 Acoustic Drums & Thai Instruments", () => {
+  // Thai & Cultural Instruments in presets
+  assert.ok(INSTRUMENT_PRESETS.keys.some((p) => p.prog === 13)); // Ranat Ek
+  assert.ok(INSTRUMENT_PRESETS.guitar.some((p) => p.prog === 105)); // Phin
+  assert.ok(INSTRUMENT_PRESETS.strings.some((p) => p.prog === 110)); // Saw Duang
+
+  // 3/4 and 6/8 Time Signatures
+  const waltz = compose2026Song({ genreId: "tpop-modern-2026", bpm: 120, seed: 100, overrides: { timeSignature: "3/4" } });
+  assert.equal(waltz.meta.timeSignature, "3/4");
+  assert.equal(waltz.meta.beatsPerBar, 3);
+  assert.equal(waltz.meta.secPerBar, 1.5);
+
+  const comp68 = compose2026Song({ genreId: "modern-rnb-2026", bpm: 100, seed: 100, overrides: { timeSignature: "6/8" } });
+  assert.equal(comp68.meta.timeSignature, "6/8");
+  assert.equal(comp68.meta.beatsPerBar, 3);
+
+  // Drop Silence before Chorus + Final Chorus Key Modulation (+2) + Tempo Ramp + Groove Laid-Back + Acoustic Drums MIDI
+  const base = compose2026Song({ genreId: "cyber-synthpop-2026", bpm: 120, seed: 555 });
+  const arr = compose2026Song({
+    genreId: "cyber-synthpop-2026",
+    bpm: 120,
+    seed: 555,
+    overrides: {
+      dropSilence: true,
+      keyModulation: 2,
+      tempoRamp: "outroRitard",
+      grooveFeel: "laidback",
+    },
+  });
+  assert.equal(String.fromCharCode(...arr.drumsMidiBytes.slice(0, 4)), "MThd");
+  const ch2 = arr.meta.sections.find((s) => s.id === "chorus2");
+  assert.equal(ch2.keyRoot, (arr.meta.keyRoot + 2) % 12, "Final Chorus should modulate +2 semitones");
+  assert.ok(arr.meta.durationSec > base.meta.durationSec + 0.3, "Outro ritardando should lengthen duration");
+
+  // Drop Silence should clear drum hits in the last 1.25 beats before Chorus 1
+  const ch1 = arr.meta.sections.find((s) => s.id === "chorus1");
+  const spBeat = 60 / arr.meta.bpm;
+  const drumsInDropZone = arr.drums.filter((d) => d.time >= ch1.startSec - spBeat * 1.2 && d.time < ch1.startSec - 0.01);
+  assert.equal(drumsInDropZone.length, 0, `Expected 0 drums during drop silence before chorus, got ${drumsInDropZone.length}`);
+
+  // Custom Reordered / Added Sections
+  const customSecs = [
+    { ...SECTION_TEMPLATES.intro, id: "intro_a", bars: 2 },
+    { ...SECTION_TEMPLATES.chorus, id: "chorus_a", bars: 4 },
+    { ...SECTION_TEMPLATES.drop, id: "drop_a", bars: 4 },
+  ];
+  const customSong = compose2026Song({ genreId: "uk-garage-2026", seed: 77, overrides: { sections: customSecs } });
+  assert.equal(customSong.meta.totalBars, 10);
+  assert.equal(customSong.meta.sections.length, 3);
+});
+
+test("Pillar 3: Full Undo / Redo History Stack", () => {
+  const h = createHistoryStack(3);
+  assert.equal(h.canUndo(), false);
+  assert.equal(h.undo(), null);
+  h.init({ v: 1 }, "Init");
+  h.push({ v: 2 }, "Edit A");
+  h.push({ v: 3 }, "Edit B");
+  h.push({ v: 4 }, "Edit C");
+  assert.equal(h.canUndo(), true);
+  assert.equal(h.undo().state.v, 3);
+  assert.equal(h.undo().state.v, 2);
+  assert.equal(h.canRedo(), true);
+  assert.equal(h.redo().state.v, 3);
+  // New edit after undo clears redo branch
+  h.push({ v: 99 }, "Branch");
+  assert.equal(h.canRedo(), false);
+  assert.equal(h.undo().state.v, 3);
+});
+
+test("Pillar 4: Visual Parametric EQ Math & Mastering Target Presets (Spotify -14, Apple -16, Club -8, Atmos -18 LUFS)", () => {
+  const bands = createDefaultEqBands();
+  bands[0].enabled = true;
+  bands[0].freq = 120; // Low-cut HPF at 120 Hz
+  bands[2].freq = 1000;
+  bands[2].gain = 6.0; // +6 dB bell at 1 kHz
+  bands[4].freq = 8000;
+  bands[4].gain = 4.0; // +4 dB high shelf
+
+  assert.ok(evalBiquadMagnitudeDb(bands, 30, 48000) < -18, "HPF at 120Hz must strongly attenuate 30Hz");
+  assert.ok(Math.abs(evalBiquadMagnitudeDb(bands, 1000, 48000) - 6.0) < 0.8, "Bell at 1kHz must boost ~+6dB");
+  assert.ok(evalBiquadMagnitudeDb(bands, 14000, 48000) > 3.2, "High shelf must boost 14kHz");
+
+  // Mastering Target Presets accuracy & 0-clipping guarantee
+  const sr = 48000;
+  const makeTestSignal = () => {
+    const n = sr * 2;
+    const L = new Float32Array(n);
+    const R = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = 0.22 * Math.sin((2 * Math.PI * 110 * i) / sr) + 0.14 * Math.sin((2 * Math.PI * 880 * i) / sr);
+      L[i] = s;
+      R[i] = s * 0.95;
+    }
+    return [L, R];
+  };
+
+  for (const [presetId, targetLufs, maxTp] of [
+    ["spotify", -14.0, -0.95],
+    ["apple", -16.0, -0.95],
+    ["club", -8.0, -0.45],
+    ["atmos", -18.0, -0.95],
+  ]) {
+    const chs = makeTestSignal();
+    const { stats } = applyMasteringTarget(chs, sr, presetId);
+    assert.ok(Math.abs(stats.lufs - targetLufs) <= 1.2, `${presetId}: expected ~${targetLufs} LUFS, got ${stats.lufs}`);
+    assert.ok(stats.truePeakDb <= maxTp + 0.05, `${presetId}: truePeak ${stats.truePeakDb} exceeded ${maxTp}`);
+    assert.equal(stats.clipCount, 0, `${presetId}: clipCount must be 0`);
+  }
+});
+
+test("Pillar 5: Quantizer (50-100%), MP3+ID3v2+Cover, Lossless FLAC (16/24-bit) & 1-Click ZIP All Stems", () => {
+  // Quantizer: 120 BPM -> beat=0.5s, 1/16 step=0.125s. Off-grid 0.145s -> nearest 0.125s
+  assert.equal(quantizeTime(0.145, 0.5, 4, 1.0), 0.125);
+  assert.equal(quantizeTime(0.145, 0.5, 4, 0.5), 0.135);
+
+  const sr = 48000;
+  const n = 5000; // intentionally NOT a multiple of 4096 to verify partial final FLAC block!
+  const L = Float32Array.from({ length: n }, (_, i) => 0.35 * Math.sin((2 * Math.PI * 440 * i) / sr));
+  const R = Float32Array.from({ length: n }, (_, i) => 0.35 * Math.sin((2 * Math.PI * 554.37 * i) / sr));
+  const fakeCover = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const meta = { title: "Test Track 2026", artist: "Studio AI", album: "2026 Pro", genre: "T-Pop", year: "2026", bpm: 112, key: "A Major" };
+
+  // 1. MP3 + ID3v2.3 + APIC Cover Art
+  const mp3 = encodeMp3WithId3([L, R], sr, { kbps: 320, metadata: meta, coverBytes: fakeCover, coverMime: "image/jpeg" });
+  assert.equal(String.fromCharCode(mp3[0], mp3[1], mp3[2]), "ID3");
+  assert.equal(mp3[3], 3); // ID3v2.3
+  assert.ok(mp3.length > 2000, `MP3 too small: ${mp3.length}`);
+  const id3Str = new TextDecoder("latin1").decode(mp3.subarray(0, 220));
+  assert.ok(id3Str.includes("TIT2") && id3Str.includes("TPE1") && id3Str.includes("APIC"), "ID3v2 must include TIT2, TPE1, APIC");
+
+  // 2. Pure-JS Lossless FLAC (16-bit & 24-bit)
+  for (const bd of [16, 24]) {
+    const flac = encodeFlacLossless([L, R], sr, { bitDepth: bd, metadata: meta, coverBytes: fakeCover, coverMime: "image/jpeg" });
+    assert.equal(String.fromCharCode(flac[0], flac[1], flac[2], flac[3]), "fLaC");
+    assert.equal(flac[4] & 0x7f, 0); // STREAMINFO block
+    assert.ok(flac.length > n * 2 * (bd / 8), `FLAC ${bd}-bit size sanity check`);
+  }
+
+  // 3. 1-Click ZIP All Stems round-trip verification via fflate.unzipSync
+  const wav = encodeWaveExtensible([L, R], sr, { bitDepth: 24, layout: "2.0" });
+  const zip = createStemsZip({
+    "master.wav": wav,
+    "stems/01-drums.wav": wav.subarray(0, 256),
+    "project.json": new TextEncoder().encode('{"ok":true}'),
+    "cover.jpg": fakeCover,
+  });
+  assert.equal(zip[0], 0x50); // 'P'
+  assert.equal(zip[1], 0x4b); // 'K'
+  const extracted = unzipSync(zip);
+  assert.deepEqual(Object.keys(extracted).sort(), ["cover.jpg", "master.wav", "project.json", "stems/01-drums.wav"]);
+  assert.equal(extracted["master.wav"].length, wav.length);
+  assert.equal(new TextDecoder().decode(extracted["project.json"]), '{"ok":true}');
 });

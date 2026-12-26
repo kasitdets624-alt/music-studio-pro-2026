@@ -8,6 +8,9 @@ export const INSTRUMENT_PRESETS = {
     { prog: 2, label: "Bright Electric Grand" },
     { prog: 16, label: "Warm Drawbar Organ" },
     { prog: 11, label: "Vibraphone Bell" },
+    { prog: 13, label: "🇹🇭 ระนาดเอก (Ranat Ek / Xylophone)" },
+    { prog: 14, label: "🇹🇭 ฆ้องวงใหญ่ (Khong Wong / Bells)" },
+    { prog: 108, label: "🇹🇭 โปงลาง (Pong Lang / Kalimba)" },
   ],
   guitar: [
     { prog: 27, label: "Clean Electric Funk" },
@@ -15,6 +18,11 @@ export const INSTRUMENT_PRESETS = {
     { prog: 25, label: "Steel Acoustic" },
     { prog: 26, label: "Jazz Hollowbody" },
     { prog: 28, label: "Muted Electric" },
+    { prog: 29, label: "Overdrive Rock Guitar" },
+    { prog: 30, label: "Distortion Lead Guitar" },
+    { prog: 105, label: "🇹🇭 พิณอีสาน (Phin / Plucked)" },
+    { prog: 107, label: "🇹🇭 จะเข้ / ขิม (Chakhe / Koto)" },
+    { prog: 104, label: "🌏 Sitar (World)" },
   ],
   strings: [
     { prog: 48, label: "Studio Strings Ensemble" },
@@ -23,6 +31,9 @@ export const INSTRUMENT_PRESETS = {
     { prog: 89, label: "Warm Atmos Pad" },
     { prog: 91, label: "Space Choir Vox" },
     { prog: 45, label: "Pizzicato Pluck" },
+    { prog: 110, label: "🇹🇭 ซอด้วง / ซออู้ (Saw Duang / Fiddle)" },
+    { prog: 72, label: "🇹🇭 ขลุ่ยเพียงออ (Khlui / Flute)" },
+    { prog: 77, label: "🌏 Shakuhachi Flute" },
   ],
 };
 

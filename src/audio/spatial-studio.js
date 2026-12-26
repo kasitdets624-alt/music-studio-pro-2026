@@ -1,7 +1,11 @@
-// ระบบเสียง 2026 Hybrid Spatial Studio:
-// - รวม 3 Real Acoustic Stems @ 48kHz (Keys + Guitar + Strings/Choir) + Modern DSP (Drums/808/Pads/Vocal-Formant/Arp/FX)
-// - Per-stem 3-Band EQ + Per-stem Analyser + Dual L/R Master Analysers + Zero-Glitch Live AudioParam Updates
-// - Solo-Stem & Master Offline Export (2.0 M/S | Binaural HRTF | 5.1 | 7.1 @ 48 kHz / 16|24|32-bit)
+// ระบบเสียง 2026 Hybrid Spatial Studio (Pro Complete Edition):
+// - 4 Real Acoustic SF3 Stems @ 48kHz (Keys + Guitar + Strings/Choir + Acoustic Drum Kit) + Modern DSP (Drums/808/Pads/Lead/Arp/FX)
+// - Dedicated Vocal/Mic Track (Take Lanes / Comping, Key-Locked Auto-Tune, De-Esser, Doubler/Harmony, Hum-to-Melody)
+// - Dedicated User Audio/Sample Track (WAV/MP3 import with BPM & Key alignment)
+// - Per-stem 5-Band Visual Parametric EQ + Reorderable Modular FX Rack (with GR Meter) + Guitar Amp/Cab IR
+// - Group Buses (Drum Bus + Parallel NY Compression, Music Bus, Vocal Bus, Bass Bus)
+// - Timeline Automation (Filter Cutoff, Volume, Pan, Reverb Throw, Tape Stop / Beat Repeat / Glitch)
+// - Mastering Target Presets (Spotify -14, Apple -16, Club -8, Atmos -18 LUFS) + Reference Track A/B Comparison
 
 import {
   createStudioIR,
@@ -11,22 +15,41 @@ import {
   scheduleModernDrums,
   scheduleModernLead,
   scheduleModernPads,
+  schedulePerformanceFx,
   scheduleTransitions,
   triggerLiveChord,
   triggerLiveDrum,
   triggerLiveNote,
 } from "./dsp-2026.js";
+import {
+  MASTERING_PRESETS,
+  applyMasteringTarget,
+  buildTrackFxChain,
+  createDefaultEqBands,
+  createDefaultFxRack,
+  createDefaultVocalFx,
+} from "./fx-rack.js";
+import { scheduleMetronomeClick } from "./midi-input.js";
+import {
+  correctVocalPitchBuffer,
+  detectPitchTimeline,
+  estimateAudioBpm,
+  midiToFreq,
+  suggestChordsForMelody,
+} from "./pitch-engine.js";
 import { LAYOUT_SPECS, encodeWaveExtensible, measureMasteringStats } from "./wav-hires.js";
 
 export const STEMS_META = [
-  { id: "drums", label: "กลอง 2026", short: "DRUM", icon: "🥁", color: "#38bdf8", desc: "Layered Kit + TR-808 Hats" },
-  { id: "bass", label: "เบส 808/Reese", short: "BASS", icon: "🔊", color: "#818cf8", desc: "Sub <130Hz Mono" },
-  { id: "keys", label: "เปียโน/Rhodes จริง", short: "KEYS", icon: "🎹", color: "#10b981", desc: "SF3 48kHz Real Stem" },
-  { id: "guitar", label: "กีตาร์จริง", short: "GTR", icon: "🎸", color: "#f59e0b", desc: "SF3 48kHz Real Stem" },
-  { id: "pads", label: "Pads + Strings จริง", short: "PADS", icon: "🎻", color: "#c084fc", desc: "Juno + SF3 Strings/Choir" },
-  { id: "lead", label: "Vocal / Lead หลัก", short: "LEAD", icon: "🎤", color: "#f43f5e", desc: "3-Formant + Vibrato" },
-  { id: "arp", label: "3D Orbiting Arp", short: "ARP", icon: "✨", color: "#22d3ee", desc: "หมุนรอบหัว 360°" },
-  { id: "fx", label: "Transition FX", short: "FX", icon: "🌊", color: "#fb923c", desc: "Risers / Sub-Drops" },
+  { id: "drums", label: "กลอง 2026 / Acoustic", short: "DRUM", icon: "🥁", color: "#38bdf8", desc: "Hybrid Kit + SF3 Acoustic", bus: "drums" },
+  { id: "bass", label: "เบส 808/Reese", short: "BASS", icon: "🔊", color: "#818cf8", desc: "Sub <130Hz Mono", bus: "bass" },
+  { id: "keys", label: "เปียโน/Rhodes/ไทย", short: "KEYS", icon: "🎹", color: "#10b981", desc: "SF3 48kHz Real Stem", bus: "music" },
+  { id: "guitar", label: "กีตาร์ + Amp/Cab IR", short: "GTR", icon: "🎸", color: "#f59e0b", desc: "SF3 + Amp/Cab Sim", bus: "music" },
+  { id: "pads", label: "Pads + Strings/ซอ", short: "PADS", icon: "🎻", color: "#c084fc", desc: "Juno + SF3 Strings", bus: "music" },
+  { id: "lead", label: "Lead / Synth Vox", short: "LEAD", icon: "🎶", color: "#f43f5e", desc: "3-Formant + Vibrato", bus: "vocal" },
+  { id: "vocal", label: "ร้อง / Mic Takes", short: "VOX", icon: "🎤", color: "#ec4899", desc: "Mic Rec + Auto-Tune", bus: "vocal" },
+  { id: "sample", label: "Audio / Sample", short: "SMPL", icon: "📼", color: "#14b8a6", desc: "WAV/MP3 BPM+Key Sync", bus: "music" },
+  { id: "arp", label: "3D Orbiting Arp", short: "ARP", icon: "✨", color: "#22d3ee", desc: "หมุนรอบหัว 360°", bus: "music" },
+  { id: "fx", label: "Transition / Glitch", short: "FX", icon: "🌊", color: "#fb923c", desc: "Risers / Tape Stop", bus: "music" },
 ];
 
 const SR = 48000;
@@ -37,6 +60,34 @@ function makeBufferFromLR(ctx, L, R) {
   buf.getChannelData(0).set(L);
   buf.getChannelData(1).set(R);
   return buf;
+}
+
+function makeMonoBuffer(ctx, data, sampleRate = SR) {
+  if (!data || !data.length) return null;
+  const buf = ctx.createBuffer(1, data.length, sampleRate);
+  buf.getChannelData(0).set(data);
+  return buf;
+}
+
+export function computeAudioPeaks(L, R = null, buckets = 600) {
+  const out = new Float32Array(buckets);
+  const len = L?.length || 0;
+  if (!len) return out;
+  const step = len / buckets;
+  for (let b = 0; b < buckets; b++) {
+    const start = Math.floor(b * step);
+    const end = Math.min(len, Math.max(start + 1, Math.floor((b + 1) * step)));
+    let peak = 0;
+    const stride = Math.max(1, Math.floor((end - start) / 48));
+    for (let i = start; i < end; i += stride) {
+      const vl = Math.abs(L[i]);
+      const vr = R ? Math.abs(R[i]) : vl;
+      const v = Math.max(vl, vr);
+      if (v > peak) peak = v;
+    }
+    out[b] = peak;
+  }
+  return out;
 }
 
 /** ตั้ง Sidechain Ducking Gain ตามจังหวะ kickTimes */
@@ -56,8 +107,39 @@ function applySidechain(gainParam, kickTimes, startOffset, playBaseTime, depth01
   }
 }
 
+/** Schedule sorted automation breakpoints [{ time, value }] onto an AudioParam */
+function scheduleAutomationLane(param, points, defaultVal, minVal, maxVal, startOffset, playBaseTime, exponential = false) {
+  if (!param) return;
+  const clamp = (v) => Math.max(minVal, Math.min(maxVal, v));
+  if (!Array.isArray(points) || !points.length) {
+    param.setValueAtTime(clamp(defaultVal), playBaseTime);
+    return;
+  }
+  const sorted = points.slice().sort((a, b) => a.time - b.time);
+  // Interpolate value at startOffset
+  let initVal = sorted[0].value;
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].time <= startOffset) {
+      initVal = sorted[i].value;
+      if (i + 1 < sorted.length && sorted[i + 1].time > startOffset) {
+        const span = Math.max(1e-4, sorted[i + 1].time - sorted[i].time);
+        const frac = (startOffset - sorted[i].time) / span;
+        initVal = sorted[i].value + (sorted[i + 1].value - sorted[i].value) * frac;
+      }
+    }
+  }
+  param.setValueAtTime(clamp(initVal), playBaseTime);
+  for (const pt of sorted) {
+    if (pt.time <= startOffset) continue;
+    const when = playBaseTime + (pt.time - startOffset);
+    const val = clamp(pt.value);
+    if (exponential) param.exponentialRampToValueAtTime(Math.max(1e-4, val), when);
+    else param.linearRampToValueAtTime(val, when);
+  }
+}
+
 function defaultStemGain(id) {
-  return id === "drums" ? 1.05 : id === "bass" ? 1.0 : id === "lead" ? 1.05 : 0.92;
+  return id === "drums" ? 1.05 : id === "bass" ? 1.0 : id === "lead" ? 1.05 : id === "vocal" ? 1.08 : 0.92;
 }
 
 /** สร้างกราฟเสียง 2026 Spatial Studio (ใช้ทั้ง Live AudioContext และ Offline Export) */
@@ -72,14 +154,26 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     reverbDepth = 0.85,
     orbitEnabled = true,
     masterGainVal = 1.0,
+    acousticDrumBlend = 0.35,
+    masterPreset = "spotify",
+    buses = { drums: 1.0, parallelDrumComp: 0.30, music: 1.0, vocal: 1.0, bass: 1.0 },
+    guitarCab = "off",
+    vocalFx = createDefaultVocalFx(),
+    vocalTakes = [],
+    userSample = null,
+    metronomeEnabled = false,
     stemOverrides = {},
     soloStemId = null,
+    refTrack = null,
+    referenceABActive = false,
   } = opts;
 
   const stopList = [];
   const meta = song.meta;
+  const auto = song.automation || {};
+  const mPreset = MASTERING_PRESETS[masterPreset] || MASTERING_PRESETS.spotify;
 
-  // 1. 3 Convolution Reverb Buses (Front-to-Back Depth)
+  // 1. 3 Convolution Reverb Buses + Dedicated Automation Reverb Throw Bus
   const makeRevBus = (type) => {
     const inp = ctx.createGain();
     const conv = ctx.createConvolver();
@@ -97,12 +191,21 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   revHall.ret.connect(hallDuck);
   applySidechain(hallDuck.gain, song.kickTimes, startOffset, playBaseTime, sidechainAmount, 0.45, 0.19);
 
-  // 2. Per-Stem Channel Strips (3-Band EQ + Fader + Mute/Solo + Reverb Send + Lightweight Analyser)
+  // Automated Reverb Throw Bus (feeds revHall when automation points spike!)
+  const revThrowIn = ctx.createGain();
+  const revThrowGain = ctx.createGain();
+  scheduleAutomationLane(revThrowGain.gain, auto.reverbThrow, 0.0, 0.0, 1.4, startOffset, playBaseTime, false);
+  revThrowIn.connect(revThrowGain);
+  revThrowGain.connect(revHall.inp);
+
+  // 2. Per-Stem Channel Strips (5-Band Parametric EQ + Reorderable Modular FX Rack + Automation Vol/Pan + Bus Routing + Meter)
   const effectiveOverrides = soloStemId
     ? Object.fromEntries(STEMS_META.map((sm) => [sm.id, { ...(stemOverrides[sm.id] || {}), solo: sm.id === soloStemId, muted: sm.id !== soloStemId }]))
     : stemOverrides;
   const anySolo = Object.values(effectiveOverrides).some((s) => s?.solo);
   const stems = {};
+
+  const busGainOf = (busName) => Math.max(0, Math.min(1.8, buses?.[busName] ?? 1.0));
 
   for (const sm of STEMS_META) {
     const id = sm.id;
@@ -115,26 +218,75 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     else if (id === "pads") applySidechain(duckNode.gain, song.kickTimes, startOffset, playBaseTime, sidechainAmount, 0.60, 0.18);
     else if (id === "keys" || id === "guitar") applySidechain(duckNode.gain, song.kickTimes, startOffset, playBaseTime, sidechainAmount, 0.28, 0.14);
 
-    // 3-Band EQ per channel
-    const eqLow = ctx.createBiquadFilter();
-    eqLow.type = "lowshelf"; eqLow.frequency.value = 180; eqLow.gain.value = ov.eqLow ?? 0;
-    const eqMid = ctx.createBiquadFilter();
-    eqMid.type = "peaking"; eqMid.frequency.value = 1200; eqMid.Q.value = 0.9; eqMid.gain.value = ov.eqMid ?? 0;
-    const eqHigh = ctx.createBiquadFilter();
-    eqHigh.type = "highshelf"; eqHigh.frequency.value = 6500; eqHigh.gain.value = ov.eqHigh ?? 0;
+    rawIn.connect(duckNode);
 
+    // Parallel Drum Compression Stage (New York Style Smash Bus on Drums!)
+    let fxInput = duckNode;
+    let parDryGain = null;
+    let parWetGain = null;
+    if (id === "drums") {
+      const parAmt = Math.max(0, Math.min(1, buses?.parallelDrumComp ?? 0.3));
+      const drumSum = ctx.createGain();
+      parDryGain = ctx.createGain();
+      parDryGain.gain.value = 1.0;
+      const smashComp = ctx.createDynamicsCompressor();
+      smashComp.threshold.value = -28;
+      smashComp.knee.value = 4;
+      smashComp.ratio.value = 8;
+      smashComp.attack.value = 0.004;
+      smashComp.release.value = 0.085;
+      const smashSat = ctx.createWaveShaper();
+      smashSat.curve = makeWarmSatCurve(1.8, 0.16);
+      parWetGain = ctx.createGain();
+      parWetGain.gain.value = parAmt * 0.65;
+
+      duckNode.connect(parDryGain);
+      parDryGain.connect(drumSum);
+      duckNode.connect(smashComp);
+      smashComp.connect(smashSat);
+      smashSat.connect(parWetGain);
+      parWetGain.connect(drumSum);
+      fxInput = drumSum;
+    }
+
+    // 5-Band Parametric EQ + Modular Reorderable FX Rack + Guitar Amp/Cab IR + Vocal FX Chain
+    const fxOut = ctx.createGain();
+    const fxChain = buildTrackFxChain(ctx, fxInput, fxOut, {
+      eqBands: ov.eqBands || createDefaultEqBands(),
+      legacyEq: { eqLow: ov.eqLow ?? 0, eqMid: ov.eqMid ?? 0, eqHigh: ov.eqHigh ?? 0 },
+      fxRack: ov.fxRack || createDefaultFxRack(),
+      fxRackBypass: Boolean(ov.fxRackBypass),
+      bpm: meta.bpm,
+      playBaseTime,
+      stopList,
+      isGuitar: id === "guitar",
+      guitarCab,
+      isVocal: id === "vocal",
+      vocalFx,
+    });
+
+    // Automation Volume & Pan Nodes
+    const autoGain = ctx.createGain();
+    scheduleAutomationLane(autoGain.gain, auto.volume?.[id], 1.0, 0.0, 1.6, startOffset, playBaseTime, false);
+    const autoPan = ctx.createStereoPanner();
+    scheduleAutomationLane(autoPan.pan, auto.pan?.[id], 0.0, -1.0, 1.0, startOffset, playBaseTime, false);
+
+    // Strip Fader * Group Bus Trim
     const stripGain = ctx.createGain();
     const muted = Boolean(ov.muted || (anySolo && !ov.solo));
-    const volMult = ov.gain ?? defaultStemGain(id);
+    const volMult = (ov.gain ?? defaultStemGain(id)) * busGainOf(sm.bus);
     stripGain.gain.value = muted ? 0 : volMult;
 
-    let meter = null;
-    rawIn.connect(duckNode);
-    duckNode.connect(eqLow);
-    eqLow.connect(eqMid);
-    eqMid.connect(eqHigh);
-    eqHigh.connect(stripGain);
+    fxOut.connect(autoGain);
+    autoGain.connect(autoPan);
+    autoPan.connect(stripGain);
 
+    // Feed lead/vocal/keys into Reverb Throw bus for automated reverb throws
+    if (id === "lead" || id === "vocal" || id === "keys") {
+      stripGain.connect(revThrowIn);
+    }
+
+    let meter = null;
     if (!isOffline) {
       meter = ctx.createAnalyser();
       meter.fftSize = 256;
@@ -142,7 +294,7 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
       stripGain.connect(meter);
     }
 
-    const wetLvl = muted ? 0 : (ov.wet ?? defSp.wet ?? 0.25);
+    const wetLvl = muted ? 0 : (id === "vocal" ? (vocalFx?.reverbThrow ?? defSp.wet ?? 0.3) : (ov.wet ?? defSp.wet ?? 0.25));
     const sendGain = ctx.createGain();
     sendGain.gain.value = defSp.reverb === "none" ? 0 : wetLvl;
     if (defSp.reverb !== "none") {
@@ -154,13 +306,13 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
 
     stems[id] = {
       id,
+      bus: sm.bus,
       rawIn,
       out: stripGain,
-      eqLow,
-      eqMid,
-      eqHigh,
+      fxChain,
       stripGain,
       sendGain,
+      parWetGain,
       reverbBus: defSp.reverb,
       defaultWet: defSp.wet ?? 0.25,
       meter,
@@ -169,9 +321,9 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     };
   }
 
-  // 3. Schedule Acoustic Buffers (Keys + Guitar + Strings/Choir) + Modern DSP Instruments
+  // 3. Schedule Acoustic SF3 Stems (Keys + Guitar + Strings + Acoustic Drums Blend)
   const startAcousticStem = (buf, dest, hpfHz = 110, gainMul = 1.0) => {
-    if (!buf) return;
+    if (!buf || gainMul <= 0.005) return;
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const hpf = ctx.createBiquadFilter();
@@ -188,26 +340,134 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   };
   startAcousticStem(stemsBuffers.keys, stems.keys.rawIn, 110, 1.0);
   startAcousticStem(stemsBuffers.guitar, stems.guitar.rawIn, 120, 1.0);
-  startAcousticStem(stemsBuffers.strings, stems.pads.rawIn, 145, 0.72); // Real SF3 Strings/Choir layered in Pads!
+  startAcousticStem(stemsBuffers.strings, stems.pads.rawIn, 145, 0.72);
 
-  scheduleModernDrums(ctx, stems.drums.rawIn, song.drums, startOffset, playBaseTime, stopList, meta.drumStyle || "rnb2026", meta.durationSec);
+  // Hybrid Drum Realism: Blend Real SF3 Acoustic Drum Kit + Modern 2026 Round-Robin DSP
+  const acBlend = Math.max(0, Math.min(1, acousticDrumBlend));
+  if (stemsBuffers.drumsAcoustic && acBlend > 0.02) {
+    startAcousticStem(stemsBuffers.drumsAcoustic, stems.drums.rawIn, 35, acBlend * 0.92);
+  }
+  const dspDrumGain = ctx.createGain();
+  dspDrumGain.gain.value = Math.max(0.2, 1.0 - acBlend * 0.55);
+  dspDrumGain.connect(stems.drums.rawIn);
+  scheduleModernDrums(ctx, dspDrumGain, song.drums, startOffset, playBaseTime, stopList, meta.drumStyle || "rnb2026", meta.durationSec);
+
   scheduleModernBass(ctx, stems.bass.rawIn, song.bass, meta.bassStyle, startOffset, playBaseTime, stopList);
   scheduleModernPads(ctx, stems.pads.rawIn, song.pads, meta.padStyle, startOffset, playBaseTime, stopList);
   scheduleModernLead(ctx, stems.lead.rawIn, song.lead, meta.leadStyle, meta.bpm, startOffset, playBaseTime, stopList);
 
-  // 4. Spatial Routing (4 โหมด: 2.0 M/S | Binaural HRTF | 5.1 | 7.1)
-  const panners = {}; // maps stemId -> PannerNode[] or StereoPannerNode
+  // 3B. Schedule Vocal Takes (Active Comping Takes + Optional Auto-Tune Harmony Layer)
+  for (const take of vocalTakes || []) {
+    if (!take || !take.active || take.muted) continue;
+    const data = take.correctedData || take.rawData;
+    if (!data || !data.length) continue;
+    const tBuf = makeMonoBuffer(ctx, data, take.sampleRate || SR);
+    if (!tBuf) continue;
+    const takeStart = take.startSec || 0;
+    const takeDur = tBuf.duration;
+    if (takeStart + takeDur <= startOffset) continue;
+
+    const src = ctx.createBufferSource();
+    src.buffer = tBuf;
+    const g = ctx.createGain();
+    g.gain.value = 0.96;
+    src.connect(g);
+    g.connect(stems.vocal.rawIn);
+
+    if (startOffset <= takeStart) {
+      src.start(playBaseTime + (takeStart - startOffset), 0);
+    } else {
+      src.start(playBaseTime, Math.min(takeDur - 0.02, startOffset - takeStart));
+    }
+    stopList.push(src);
+
+    // Optional Harmony Voice (+3rd / +5th)
+    if (take.harmonyData && vocalFx?.harmonyMode && vocalFx.harmonyMode !== "off") {
+      const hBuf = makeMonoBuffer(ctx, take.harmonyData, take.sampleRate || SR);
+      if (hBuf) {
+        const hSrc = ctx.createBufferSource();
+        hSrc.buffer = hBuf;
+        const hPan = ctx.createStereoPanner();
+        hPan.pan.value = 0.35;
+        const hG = ctx.createGain();
+        hG.gain.value = 0.42;
+        hSrc.connect(hPan);
+        hPan.connect(hG);
+        hG.connect(stems.vocal.rawIn);
+        if (startOffset <= takeStart) hSrc.start(playBaseTime + (takeStart - startOffset), 0);
+        else hSrc.start(playBaseTime, Math.min(hBuf.duration - 0.02, startOffset - takeStart));
+        stopList.push(hSrc);
+      }
+    }
+  }
+
+  // 3C. Schedule Imported User Audio / Sample Track (BPM + Key Aligned)
+  if (userSample && userSample.rawL && userSample.rawL.length) {
+    const sBuf = makeBufferFromLR(ctx, userSample.rawL, userSample.rawR || userSample.rawL);
+    if (sBuf) {
+      const bpmRatio = (meta.bpm || 120) / Math.max(50, userSample.originalBpm || meta.bpm || 120);
+      const pitchRatio = Math.pow(2, (userSample.semitoneShift || 0) / 12);
+      const rate = Math.max(0.5, Math.min(2.0, bpmRatio * pitchRatio));
+      const clipStart = userSample.startSec || 0;
+      const trimStart = Math.max(0, userSample.trimStart || 0);
+      const trimEnd = userSample.trimEnd > trimStart ? Math.min(sBuf.duration, userSample.trimEnd) : sBuf.duration;
+      const clipDur = Math.max(0.05, (trimEnd - trimStart) / rate);
+
+      if (userSample.loop || clipStart + clipDur > startOffset) {
+        const src = ctx.createBufferSource();
+        src.buffer = sBuf;
+        src.playbackRate.setValueAtTime(rate, playBaseTime);
+        if (userSample.loop) {
+          src.loop = true;
+          src.loopStart = trimStart;
+          src.loopEnd = trimEnd;
+        }
+        const g = ctx.createGain();
+        g.gain.value = userSample.gain ?? 0.9;
+        src.connect(g);
+        g.connect(stems.sample.rawIn);
+
+        if (startOffset <= clipStart) {
+          src.start(playBaseTime + (clipStart - startOffset), trimStart, userSample.loop ? Math.max(0.1, meta.durationSec - clipStart) : trimEnd - trimStart);
+        } else if (userSample.loop) {
+          const loopedOff = trimStart + (((startOffset - clipStart) * rate) % Math.max(0.05, trimEnd - trimStart));
+          src.start(playBaseTime, loopedOff, Math.max(0.1, meta.durationSec - startOffset));
+        } else {
+          const off = trimStart + (startOffset - clipStart) * rate;
+          if (off < trimEnd - 0.02) src.start(playBaseTime, off, trimEnd - off);
+        }
+        stopList.push(src);
+      }
+    }
+  }
+
+  // 4. Spatial Routing + Master Automation Filter + Performance FX Gate + Reference Track A/B
+  const panners = {};
   let analyser = null;
   let analyserL = null;
   let analyserR = null;
   let masterTrim = null;
   let widthGainNode = null;
+  let masterFilter = null;
+  let musicGate = null;
+  let mixABGain = null;
+  let refABGain = null;
 
   const attach2ChMaster = (stereoSource) => {
+    // Master Filter Cutoff Automation + Tape Stop / Beat Repeat / Glitch Performance Gate
+    masterFilter = ctx.createBiquadFilter();
+    masterFilter.type = "lowpass";
+    masterFilter.Q.value = 0.85;
+    scheduleAutomationLane(masterFilter.frequency, auto.filterCutoff, 19500, 140, 19500, startOffset, playBaseTime, true);
+
+    musicGate = ctx.createGain();
+    musicGate.gain.setValueAtTime(1.0, playBaseTime);
+    schedulePerformanceFx(ctx, masterFilter, musicGate, stems.fx.rawIn, auto.fxPerformance, meta.bpm, startOffset, playBaseTime, stopList);
+
     const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -13;
+    comp.threshold.value = mPreset.compThresh;
     comp.knee.value = 10;
-    comp.ratio.value = 2.6;
+    comp.ratio.value = mPreset.compRatio;
     comp.attack.value = 0.018;
     comp.release.value = 0.14;
 
@@ -216,21 +476,61 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     sat.oversample = "4x";
 
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -2.4;
+    limiter.threshold.value = mPreset.truePeakDb - 1.2;
     limiter.knee.value = 0.5;
     limiter.ratio.value = 20;
     limiter.attack.value = 0.001;
     limiter.release.value = 0.05;
 
     masterTrim = ctx.createGain();
-    masterTrim.gain.value = 0.80 * masterGainVal;
+    const presetTrim = mPreset.id === "club" ? 1.08 : mPreset.id === "atmos" ? 0.72 : mPreset.id === "apple" ? 0.78 : 0.84;
+    masterTrim.gain.value = presetTrim * masterGainVal;
 
-    stereoSource.connect(comp);
+    stereoSource.connect(masterFilter);
+    masterFilter.connect(musicGate);
+    musicGate.connect(comp);
     comp.connect(sat);
     sat.connect(limiter);
     limiter.connect(masterTrim);
 
+    // Reference Track A/B Switcher (Live only — never pollutes offline export!)
+    let finalOut = masterTrim;
     if (!isOffline) {
+      const abSum = ctx.createGain();
+      mixABGain = ctx.createGain();
+      refABGain = ctx.createGain();
+      const useRef = Boolean(referenceABActive && refTrack?.buffer);
+      mixABGain.gain.value = useRef ? 0 : 1;
+      refABGain.gain.value = useRef ? Math.pow(10, (refTrack?.gainMatchDb || 0) / 20) : 0;
+
+      masterTrim.connect(mixABGain);
+      mixABGain.connect(abSum);
+
+      if (refTrack?.buffer) {
+        const rSrc = ctx.createBufferSource();
+        rSrc.buffer = refTrack.buffer;
+        rSrc.loop = true;
+        rSrc.connect(refABGain);
+        refABGain.connect(abSum);
+        rSrc.start(playBaseTime, startOffset % Math.max(0.2, refTrack.buffer.duration));
+        stopList.push(rSrc);
+      }
+
+      // Live Metronome Clicks (if enabled during live playback)
+      if (metronomeEnabled) {
+        const metBus = ctx.createGain();
+        metBus.gain.value = 0.55;
+        metBus.connect(ctx.destination);
+        const spBeat = 60 / Math.max(50, meta.bpm || 120);
+        const bpb = meta.beatsPerBar || 4;
+        const firstBeatIdx = Math.ceil(startOffset / spBeat);
+        const maxBeatIdx = Math.min(firstBeatIdx + 320, Math.floor(meta.durationSec / spBeat));
+        for (let b = firstBeatIdx; b <= maxBeatIdx; b++) {
+          const when = playBaseTime + (b * spBeat - startOffset);
+          if (when >= playBaseTime) scheduleMetronomeClick(ctx, metBus, when, b % bpb === 0);
+        }
+      }
+
       analyser = ctx.createAnalyser();
       analyser.fftSize = 2048;
       analyser.smoothingTimeConstant = 0.80;
@@ -242,21 +542,23 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
       analyserR.fftSize = 512;
       analyserR.smoothingTimeConstant = 0.55;
 
-      masterTrim.connect(analyser);
+      abSum.connect(analyser);
       analyser.connect(sp);
       sp.connect(analyserL, 0);
       sp.connect(analyserR, 1);
       analyser.connect(ctx.destination);
+      finalOut = abSum;
     } else {
       masterTrim.connect(ctx.destination);
     }
+    return finalOut;
   };
 
   if (layout === "2.0") {
     const mixBus = ctx.createGain();
     for (const s of Object.values(stems)) {
       const p = ctx.createStereoPanner();
-      p.pan.value = s.id === "bass" || s.id === "drums" || s.id === "lead" ? 0 : Math.max(-0.95, Math.min(0.95, s.pos.x / 2.2));
+      p.pan.value = s.id === "bass" || s.id === "drums" || s.id === "lead" || s.id === "vocal" ? 0 : Math.max(-0.95, Math.min(0.95, s.pos.x / 2.2));
       s.out.connect(p);
       p.connect(mixBus);
       panners[s.id] = p;
@@ -337,6 +639,8 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     stems.bass.out.connect(binSum);
     panners.drums = routeStereoHRTF(stems.drums.out, [stems.drums.pos.x - 0.9, 0.0, stems.drums.pos.z], [stems.drums.pos.x + 0.9, 0.0, stems.drums.pos.z], 1.0);
     panners.lead = routeStereoHRTF(stems.lead.out, [stems.lead.pos.x - 0.65, 0.25, stems.lead.pos.z], [stems.lead.pos.x + 0.65, 0.25, stems.lead.pos.z], 1.0);
+    panners.vocal = routeStereoHRTF(stems.vocal.out, [stems.vocal.pos.x - 0.45, 0.3, stems.vocal.pos.z], [stems.vocal.pos.x + 0.45, 0.3, stems.vocal.pos.z], 1.08);
+    panners.sample = routeStereoHRTF(stems.sample.out, [stems.sample.pos.x - 0.9, 0.15, stems.sample.pos.z], [stems.sample.pos.x + 0.9, 0.15, stems.sample.pos.z], 1.0);
     panners.keys = routeStereoHRTF(stems.keys.out, [stems.keys.pos.x - 0.85, 0.3, stems.keys.pos.z], [stems.keys.pos.x + 0.85, 0.3, stems.keys.pos.z], 1.1);
     panners.guitar = routeStereoHRTF(stems.guitar.out, [stems.guitar.pos.x - 0.85, 0.3, stems.guitar.pos.z], [stems.guitar.pos.x + 0.85, 0.3, stems.guitar.pos.z], 1.1);
     panners.pads = routeStereoHRTF(stems.pads.out, [stems.pads.pos.x - 2.6, 1.2, stems.pads.pos.z], [stems.pads.pos.x + 2.6, 1.2, stems.pads.pos.z], 1.28);
@@ -388,6 +692,9 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     routeMonoToCh(stems.drums.out, 2, 0.48);
     routeStereoToBus(stems.lead.out, 0, 1, 0.48);
     routeMonoToCh(stems.lead.out, 2, 0.85);
+    routeStereoToBus(stems.vocal.out, 0, 1, 0.35);
+    routeMonoToCh(stems.vocal.out, 2, 0.92);
+    routeStereoToBus(stems.sample.out, 0, 1, 0.9);
     routeStereoToBus(stems.keys.out, 0, 1, 0.9);
     routeStereoToBus(stems.guitar.out, 0, 1, 0.9);
     routeStereoToBus(revPlate.ret, 0, 1, 0.75);
@@ -464,18 +771,22 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   }
 
   // Zero-glitch live setters
-  const applyLiveOverrides = (overrides) => {
+  const applyLiveOverrides = (overrides, curBuses = buses) => {
     const now = ctx.currentTime;
     const anyS = Object.values(overrides).some((s) => s?.solo);
     for (const sm of STEMS_META) {
       const st = stems[sm.id];
       const ov = overrides[sm.id] || {};
       const muted = Boolean(ov.muted || (anyS && !ov.solo));
-      const gainVal = muted ? 0 : (ov.gain ?? defaultStemGain(sm.id));
+      const bGain = Math.max(0, Math.min(1.8, curBuses?.[sm.bus] ?? 1.0));
+      const gainVal = muted ? 0 : (ov.gain ?? defaultStemGain(sm.id)) * bGain;
       st.stripGain.gain.setTargetAtTime(gainVal, now, 0.015);
-      st.eqLow.gain.setTargetAtTime(ov.eqLow ?? 0, now, 0.02);
-      st.eqMid.gain.setTargetAtTime(ov.eqMid ?? 0, now, 0.02);
-      st.eqHigh.gain.setTargetAtTime(ov.eqHigh ?? 0, now, 0.02);
+      if (st.parWetGain) {
+        st.parWetGain.gain.setTargetAtTime(Math.max(0, Math.min(1, curBuses?.parallelDrumComp ?? 0.3)) * 0.65, now, 0.02);
+      }
+      if (ov.eqBands && st.fxChain) {
+        st.fxChain.applyLiveEq(ov.eqBands);
+      }
       if (st.reverbBus !== "none") {
         st.sendGain.gain.setTargetAtTime(muted ? 0 : (ov.wet ?? st.defaultWet), now, 0.02);
       }
@@ -488,7 +799,7 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
       const panNode = panners[sm.id];
       if (panNode) {
         if (Array.isArray(panNode)) {
-          const halfSpread = sm.id === "pads" ? 2.4 : sm.id === "drums" ? 0.9 : sm.id === "lead" ? 0.65 : 0.85;
+          const halfSpread = sm.id === "pads" ? 2.4 : sm.id === "drums" ? 0.9 : sm.id === "lead" ? 0.65 : sm.id === "vocal" ? 0.45 : 0.85;
           panNode[0].positionX.setTargetAtTime(x - halfSpread, now, 0.025);
           panNode[0].positionY.setTargetAtTime(y, now, 0.025);
           panNode[0].positionZ.setTargetAtTime(z, now, 0.025);
@@ -510,7 +821,7 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   const applyLiveGlobals = (g) => {
     const now = ctx.currentTime;
     if (masterTrim && typeof g.masterGainVal === "number") {
-      masterTrim.gain.setTargetAtTime(0.80 * g.masterGainVal, now, 0.015);
+      masterTrim.gain.setTargetAtTime(0.84 * g.masterGainVal, now, 0.015);
     }
     if (typeof g.reverbDepth === "number") {
       const rv = Math.max(0, Math.min(1.6, g.reverbDepth));
@@ -520,6 +831,11 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
     }
     if (widthGainNode && typeof g.stereoWidth === "number") {
       widthGainNode.gain.setTargetAtTime(g.stereoWidth * 0.96, now, 0.025);
+    }
+    if (mixABGain && refABGain && typeof g.referenceABActive === "boolean") {
+      const useRef = Boolean(g.referenceABActive && refTrack?.buffer);
+      mixABGain.gain.setTargetAtTime(useRef ? 0 : 1, now, 0.02);
+      refABGain.gain.setTargetAtTime(useRef ? Math.pow(10, (refTrack?.gainMatchDb || 0) / 20) : 0, now, 0.02);
     }
   };
 
@@ -552,20 +868,35 @@ export class SpatialStudioController {
     this.workerReady = false;
     this.jobSeq = 0;
     this.currentSong = null;
-    this.stemsBuffers = { keys: null, guitar: null, strings: null };
-    this.rawStems = { keysL: null, keysR: null, gtrL: null, gtrR: null, strL: null, strR: null };
-    this.stemPeaks = { keys: null, guitar: null, strings: null };
+    this.stemsBuffers = { keys: null, guitar: null, strings: null, drumsAcoustic: null };
+    this.rawStems = { keysL: null, keysR: null, gtrL: null, gtrR: null, strL: null, strR: null, drmL: null, drmR: null };
+    this.stemPeaks = { keys: null, guitar: null, strings: null, drumsAcoustic: null, vocal: null, sample: null };
     this.activeGraph = null;
     this.liveTriggerBus = null;
     this.playing = false;
     this.loop = true;
-    this.loopRegion = null; // { startSec, endSec, sectionId } | null
+    this.loopRegion = null;
     this.pauseOffset = 0;
     this.playStartedAtCtx = 0;
     this.playStartOffset = 0;
     this._tmpBytes = new Float32Array(256);
     this._tmpL = new Float32Array(512);
     this._tmpR = new Float32Array(512);
+
+    // Vocals / Mic Recording State
+    this.vocalTakes = [];
+    this.micRecording = false;
+    this._mediaRecorder = null;
+    this._micStream = null;
+    this._micMonitorNode = null;
+    this._micStartSongSec = 0;
+
+    // Imported User Audio Sample
+    this.userSample = null;
+
+    // Reference Track A/B Comparison
+    this.refTrack = null;
+
     this.settings = {
       layout: "binaural",
       bitDepth: 24,
@@ -574,6 +905,14 @@ export class SpatialStudioController {
       reverbDepth: 0.85,
       orbitEnabled: true,
       masterGainVal: 1.0,
+      acousticDrumBlend: 0.35,
+      masterPreset: "spotify",
+      guitarCab: "off",
+      metronomeEnabled: false,
+      countInBars: 1,
+      referenceABActive: false,
+      buses: { drums: 1.0, parallelDrumComp: 0.30, music: 1.0, vocal: 1.0, bass: 1.0 },
+      vocalFx: createDefaultVocalFx(),
       stemOverrides: {},
     };
   }
@@ -596,7 +935,7 @@ export class SpatialStudioController {
           onProgress({ pct: m.pct, text: `กำลังโหลดคลังเสียงจริง (MuseScore_General.sf3 @ 48 kHz)... ${(m.bytes / 1048576).toFixed(1)} MB` });
         } else if (m.type === "ready") {
           this.workerReady = true;
-          onProgress({ pct: 100, text: "พร้อมใช้งาน 2026 Hybrid Spatial Engine (48 kHz)" });
+          onProgress({ pct: 100, text: "พร้อมใช้งาน 2026 Hybrid Spatial Engine (48 kHz · 4 SF3 Stems)" });
           resolve();
         } else if (m.type === "error" && !m.jobId) {
           reject(new Error(m.message));
@@ -625,7 +964,7 @@ export class SpatialStudioController {
     }
 
     if (!this.workerReady) return;
-    onStatus("กำลังเรนเดอร์ 3 สเต็มจริง (Keys / Guitar / Strings) @ 48 kHz...");
+    onStatus("กำลังเรนเดอร์ 4 สเต็มจริง (Keys / Guitar / Strings / Acoustic Kit) @ 48 kHz...");
     const jobId = ++this.jobSeq;
     const res = await new Promise((resolve, reject) => {
       const handler = (e) => {
@@ -646,6 +985,7 @@ export class SpatialStudioController {
         keysMidiBytes: song.keysMidiBytes,
         guitarMidiBytes: song.guitarMidiBytes,
         stringsMidiBytes: song.stringsMidiBytes,
+        drumsMidiBytes: song.drumsMidiBytes,
         durationSec: song.meta.durationSec,
       });
     });
@@ -657,22 +997,26 @@ export class SpatialStudioController {
       gtrR: new Float32Array(res.gtrR),
       strL: new Float32Array(res.strL),
       strR: new Float32Array(res.strR),
+      drmL: new Float32Array(res.drmL || 0),
+      drmR: new Float32Array(res.drmR || 0),
     };
     this.stemPeaks = {
+      ...this.stemPeaks,
       keys: new Float32Array(res.peaks.keys),
       guitar: new Float32Array(res.peaks.guitar),
       strings: new Float32Array(res.peaks.strings),
+      drumsAcoustic: new Float32Array(res.peaks.drumsAcoustic || 0),
     };
     this.stemsBuffers = {
       keys: makeBufferFromLR(this.ctx, this.rawStems.keysL, this.rawStems.keysR),
       guitar: makeBufferFromLR(this.ctx, this.rawStems.gtrL, this.rawStems.gtrR),
       strings: makeBufferFromLR(this.ctx, this.rawStems.strL, this.rawStems.strR),
+      drumsAcoustic: makeBufferFromLR(this.ctx, this.rawStems.drmL, this.rawStems.drmR),
     };
-    onStatus("พร้อมเล่น (48 kHz · 3 Real SF3 Stems + 3D Spatial)");
+    onStatus("พร้อมเล่น (48 kHz · 4 Real SF3 Stems + 3D Spatial + FX Rack)");
     if (wasPlaying && preserveOverrides) await this.play(resumeAt);
   }
 
-  /** อัปเดตข้อมูลโน้ต/กลองสด (ใช้เมื่อแก้ไขใน Piano Roll หรือ Step Sequencer) */
   async hotReloadEvents() {
     if (!this.playing) return;
     await this.play(this.getCurrentTime());
@@ -690,6 +1034,9 @@ export class SpatialStudioController {
     const baseTime = this.ctx.currentTime + 0.035;
     this.activeGraph = buildSpatialGraph(this.ctx, this.currentSong, this.stemsBuffers, {
       ...this.settings,
+      vocalTakes: this.vocalTakes,
+      userSample: this.userSample,
+      refTrack: this.refTrack,
       isOffline: false,
       startOffset: offset,
       playBaseTime: baseTime,
@@ -730,27 +1077,385 @@ export class SpatialStudioController {
     this.loopRegion = region || null;
   }
 
-  /** Zero-Glitch live setting updates! */
   async updateSetting(key, val) {
     this.settings[key] = val;
     if (this.playing && this.activeGraph) {
-      if (key === "masterGainVal" || key === "reverbDepth" || key === "stereoWidth") {
+      if (key === "masterGainVal" || key === "reverbDepth" || key === "stereoWidth" || key === "referenceABActive") {
         this.activeGraph.applyLiveGlobals({ [key]: val });
         return;
       }
-      // โครงสร้างที่ต้องสร้างกราฟใหม่เท่านั้น (layout, sidechainAmount, orbitEnabled)
+      if (key === "buses") {
+        this.activeGraph.applyLiveOverrides(this.settings.stemOverrides, this.settings.buses);
+        return;
+      }
       await this.play(this.getCurrentTime());
     }
   }
 
-  /** Zero-Glitch live stem parameter updates (Mute/Solo/Gain/EQ/Wet/3D X-Y-Z) */
-  updateStemOverride(stemId, patch) {
-    this.settings.stemOverrides[stemId] = { ...(this.settings.stemOverrides[stemId] || {}), ...patch };
+  updateBus(busKey, val) {
+    this.settings.buses = { ...this.settings.buses, [busKey]: val };
     if (this.playing && this.activeGraph) {
-      this.activeGraph.applyLiveOverrides(this.settings.stemOverrides);
+      this.activeGraph.applyLiveOverrides(this.settings.stemOverrides, this.settings.buses);
     }
   }
 
+  /** Zero-Glitch live stem parameter updates (Mute/Solo/Gain/EQ/Wet/3D X-Y-Z) or hot-rebuild for FX rack topology */
+  updateStemOverride(stemId, patch, { requiresRebuild = false } = {}) {
+    const prev = this.settings.stemOverrides[stemId] || {};
+    const next = { ...prev, ...patch };
+    // Keep legacy eqLow/eqMid/eqHigh synced into 5-band eqBands if caller updated legacy keys
+    if ("eqLow" in patch || "eqMid" in patch || "eqHigh" in patch) {
+      const bands = (next.eqBands || createDefaultEqBands()).map((b) => ({ ...b }));
+      if ("eqLow" in patch) bands[1].gain = patch.eqLow;
+      if ("eqMid" in patch) bands[2].gain = patch.eqMid;
+      if ("eqHigh" in patch) bands[4].gain = patch.eqHigh;
+      next.eqBands = bands;
+    }
+    this.settings.stemOverrides[stemId] = next;
+    if (this.playing && this.activeGraph) {
+      if (requiresRebuild) {
+        this.play(this.getCurrentTime());
+      } else {
+        this.activeGraph.applyLiveOverrides(this.settings.stemOverrides, this.settings.buses);
+      }
+    }
+  }
+
+  getStemEqBands(stemId) {
+    const ov = this.settings.stemOverrides[stemId];
+    if (ov?.eqBands && ov.eqBands.length === 5) return ov.eqBands;
+    const def = createDefaultEqBands();
+    if (ov) {
+      if (typeof ov.eqLow === "number") def[1].gain = ov.eqLow;
+      if (typeof ov.eqMid === "number") def[2].gain = ov.eqMid;
+      if (typeof ov.eqHigh === "number") def[4].gain = ov.eqHigh;
+    }
+    return def;
+  }
+
+  getStemFxRack(stemId) {
+    const ov = this.settings.stemOverrides[stemId];
+    if (ov?.fxRack && ov.fxRack.length) return ov.fxRack;
+    return createDefaultFxRack();
+  }
+
+  getStemGainReductionDb(stemId) {
+    if (!this.playing || !this.activeGraph?.stems?.[stemId]?.fxChain) return 0;
+    return this.activeGraph.stems[stemId].fxChain.getGainReductionDb();
+  }
+
+  /* ================= VOCAL / MIC RECORDING + COMPING + AUTO-TUNE + HUM-TO-MELODY ================= */
+  async runCountIn(bars = 1, onTick = () => {}) {
+    if (!bars || bars <= 0 || !this.ctx || !this.currentSong) return;
+    await this.ensureReadyCtx();
+    const spBeat = 60 / Math.max(50, this.currentSong.meta.bpm || 120);
+    const bpb = this.currentSong.meta.beatsPerBar || 4;
+    const totalBeats = bars * bpb;
+    const now = this.ctx.currentTime + 0.04;
+    for (let i = 0; i < totalBeats; i++) {
+      scheduleMetronomeClick(this.ctx, this.liveTriggerBus, now + i * spBeat, i % bpb === 0);
+      setTimeout(() => onTick(totalBeats - i), Math.round(i * spBeat * 1000));
+    }
+    await new Promise((r) => setTimeout(r, Math.round(totalBeats * spBeat * 1000) + 40));
+  }
+
+  async startMicRecording({ monitor = false, countInBars = this.settings.countInBars, onCountIn = () => {}, onComplete = () => {} } = {}) {
+    if (this.micRecording) return;
+    await this.ensureReadyCtx();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error("เบราว์เซอร์ไม่รองรับการอัดไมโครโฟน (ใช้ปุ่ม Demo Vocal Take เพื่อทดสอบ Vocal FX แทนได้)");
+    }
+
+    this._micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+
+    if (monitor) {
+      const src = this.ctx.createMediaStreamSource(this._micStream);
+      const monGain = this.ctx.createGain();
+      monGain.gain.value = 0.65;
+      src.connect(monGain);
+      monGain.connect(this.ctx.destination);
+      this._micMonitorNode = { src, monGain };
+    }
+
+    if (countInBars > 0) {
+      await this.runCountIn(countInBars, onCountIn);
+    }
+
+    this._micStartSongSec = this.getCurrentTime();
+    const chunks = [];
+    this._mediaRecorder = new MediaRecorder(this._micStream);
+    this._mediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+    this._mediaRecorder.onstop = async () => {
+      try {
+        const blob = new Blob(chunks, { type: this._mediaRecorder?.mimeType || "audio/webm" });
+        const arr = await blob.arrayBuffer();
+        const decoded = await this.ctx.decodeAudioData(arr);
+        const mono = decoded.getChannelData(0).slice();
+        const take = this._addVocalTakeFromPcm(mono, decoded.sampleRate, this._micStartSongSec, `Mic Take ${this.vocalTakes.length + 1}`);
+        onComplete(take);
+      } catch (err) {
+        console.error("Mic decode failed:", err);
+        onComplete(null, err);
+      } finally {
+        this._cleanupMic();
+      }
+    };
+
+    this.micRecording = true;
+    this._mediaRecorder.start(100);
+    if (!this.playing) await this.play(this._micStartSongSec);
+  }
+
+  stopMicRecording() {
+    if (!this.micRecording) return;
+    this.micRecording = false;
+    if (this._mediaRecorder && this._mediaRecorder.state !== "inactive") {
+      this._mediaRecorder.stop();
+    } else {
+      this._cleanupMic();
+    }
+  }
+
+  _cleanupMic() {
+    if (this._micMonitorNode) {
+      try { this._micMonitorNode.src.disconnect(); this._micMonitorNode.monGain.disconnect(); } catch {}
+      this._micMonitorNode = null;
+    }
+    if (this._micStream) {
+      for (const t of this._micStream.getTracks()) t.stop();
+      this._micStream = null;
+    }
+    this._mediaRecorder = null;
+    this.micRecording = false;
+  }
+
+  _addVocalTakeFromPcm(monoData, sampleRate, startSec, name) {
+    // Deactivate previous takes on overlapping comping lane by default so latest take is active
+    for (const t of this.vocalTakes) t.active = false;
+    const take = {
+      id: `take-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      name,
+      startSec: Math.max(0, startSec),
+      rawData: monoData,
+      correctedData: null,
+      harmonyData: null,
+      sampleRate: sampleRate || SR,
+      durationSec: monoData.length / (sampleRate || SR),
+      peaks: computeAudioPeaks(monoData, null, 240),
+      active: true,
+      muted: false,
+    };
+    this.vocalTakes.push(take);
+    this.reprocessVocalAutoTune();
+    this._rebuildVocalTimelinePeaks();
+    return take;
+  }
+
+  /** Synthesize a clean slightly-detuned demo vocal phrase (for testing Auto-Tune, Harmony, Comping & Hum-to-Melody without hardware mic) */
+  generateDemoVocalTake() {
+    if (!this.currentSong) return null;
+    const m = this.currentSong.meta;
+    const chSec = m.sections.find((s) => (s.id || "").includes("chorus")) || m.sections[0];
+    const startSec = chSec ? chSec.startSec : 0;
+    const spBeat = 60 / m.bpm;
+    const durSec = Math.min(8.0, spBeat * (m.beatsPerBar || 4) * 2);
+    const n = Math.floor(durSec * SR);
+    const pcm = new Float32Array(n);
+
+    // Pick 6 melodic phrases from current song lead or diatonic scale, intentionally detuned ±22 cents so Auto-Tune can visibly & audibly lock them!
+    const root = m.keyRoot || 0;
+    const degs = m.scale === "minor" ? [0, 3, 5, 7, 10, 7, 5, 3] : [0, 2, 4, 7, 9, 7, 4, 2];
+    const noteCount = 8;
+    const noteLen = Math.floor(n / noteCount);
+    let phase = 0;
+    for (let k = 0; k < noteCount; k++) {
+      const midi = 60 + root + degs[k % degs.length];
+      const detuneSemis = (k % 2 === 0 ? 0.24 : -0.22); // intentional human pitch drift
+      const baseHz = midiToFreq(midi + detuneSemis);
+      for (let i = 0; i < noteLen; i++) {
+        const idx = k * noteLen + i;
+        if (idx >= n) break;
+        const frac = i / noteLen;
+        const env = Math.min(1, frac * 14) * Math.min(1, (1 - frac) * 10);
+        const vib = 1 + Math.sin((2 * Math.PI * 5.2 * i) / SR) * 0.004;
+        phase += (2 * Math.PI * baseHz * vib) / SR;
+        // Rich vocal-like harmonic spectrum (fundamental + 2nd + 3rd formants)
+        const s = (Math.sin(phase) * 0.55 + Math.sin(phase * 2) * 0.28 + Math.sin(phase * 3) * 0.14 + Math.sin(phase * 4) * 0.06) * env * 0.55;
+        pcm[idx] = s;
+      }
+    }
+    const take = this._addVocalTakeFromPcm(pcm, SR, startSec, `Demo Vocal Take ${this.vocalTakes.length + 1}`);
+    this.hotReloadEvents();
+    return take;
+  }
+
+  reprocessVocalAutoTune() {
+    if (!this.currentSong) return;
+    const { keyRoot, scale } = this.currentSong.meta;
+    const vfx = this.settings.vocalFx;
+    const harmSteps = vfx.harmonyMode === "thirdUp" ? 2 : vfx.harmonyMode === "fifthUp" ? 4 : vfx.harmonyMode === "octaveDown" ? -7 : 0;
+
+    for (const take of this.vocalTakes) {
+      take.correctedData = correctVocalPitchBuffer(take.rawData, take.sampleRate, keyRoot, scale, {
+        strength: vfx.autoTuneStrength ?? 0.8,
+        retuneSpeed: vfx.retuneSpeed ?? 0.75,
+        harmonyScaleSteps: 0,
+      });
+      take.harmonyData = harmSteps !== 0
+        ? correctVocalPitchBuffer(take.rawData, take.sampleRate, keyRoot, scale, {
+            strength: 1.0,
+            retuneSpeed: 0.9,
+            harmonyScaleSteps: harmSteps,
+          })
+        : null;
+    }
+  }
+
+  setVocalTakeActive(takeId, active = true, exclusive = false) {
+    for (const t of this.vocalTakes) {
+      if (t.id === takeId) t.active = active;
+      else if (exclusive) t.active = false;
+    }
+    this._rebuildVocalTimelinePeaks();
+    this.hotReloadEvents();
+  }
+
+  deleteVocalTake(takeId) {
+    this.vocalTakes = this.vocalTakes.filter((t) => t.id !== takeId);
+    this._rebuildVocalTimelinePeaks();
+    this.hotReloadEvents();
+  }
+
+  _rebuildVocalTimelinePeaks() {
+    if (!this.currentSong) return;
+    const dur = Math.max(1, this.currentSong.meta.durationSec);
+    const out = new Float32Array(600);
+    for (const t of this.vocalTakes) {
+      if (!t.active || t.muted) continue;
+      const b0 = Math.floor((t.startSec / dur) * 600);
+      const b1 = Math.min(600, Math.ceil(((t.startSec + t.durationSec) / dur) * 600));
+      const span = Math.max(1, b1 - b0);
+      for (let b = Math.max(0, b0); b < b1; b++) {
+        const srcIdx = Math.min(t.peaks.length - 1, Math.floor(((b - b0) / span) * t.peaks.length));
+        out[b] = Math.max(out[b], t.peaks[srcIdx]);
+      }
+    }
+    this.stemPeaks.vocal = out;
+  }
+
+  /** Hum-to-Melody: Convert vocal take into quantized MIDI notes + suggested diatonic chords */
+  analyzeHumToMelody(takeId = null) {
+    if (!this.currentSong) return null;
+    const take = takeId ? this.vocalTakes.find((t) => t.id === takeId) : this.vocalTakes.find((t) => t.active) || this.vocalTakes[this.vocalTakes.length - 1];
+    if (!take) return null;
+    const m = this.currentSong.meta;
+    const notes = detectPitchTimeline(take.rawData, take.sampleRate, {
+      keyRoot: m.keyRoot,
+      scale: m.scale,
+      bpm: m.bpm,
+      quantize: true,
+      startSecOffset: take.startSec || 0,
+    });
+    const relNotes = notes.map((n) => ({ ...n, time: Math.max(0, n.time - (take.startSec || 0)) }));
+    const suggestedChords = suggestChordsForMelody(relNotes, m.keyRoot, m.scale, m.secPerBar, 8);
+    return { take, notes, suggestedChords };
+  }
+
+  /* ================= USER AUDIO / SAMPLE IMPORT (.WAV / .MP3) ================= */
+  async importUserSample(file) {
+    await this.ensureReadyCtx();
+    const arr = await file.arrayBuffer();
+    const decoded = await this.ctx.decodeAudioData(arr);
+    const rawL = decoded.getChannelData(0).slice();
+    const rawR = decoded.numberOfChannels > 1 ? decoded.getChannelData(1).slice() : rawL.slice();
+    const estBpm = estimateAudioBpm(rawL, decoded.sampleRate);
+    this.userSample = {
+      name: file.name || "Imported Sample",
+      rawL,
+      rawR,
+      sampleRate: decoded.sampleRate,
+      durationSec: decoded.duration,
+      originalBpm: estBpm,
+      semitoneShift: 0,
+      startSec: 0,
+      trimStart: 0,
+      trimEnd: decoded.duration,
+      loop: true,
+      gain: 0.9,
+      peaks: computeAudioPeaks(rawL, rawR, 600),
+    };
+    this._rebuildSampleTimelinePeaks();
+    this.hotReloadEvents();
+    return this.userSample;
+  }
+
+  updateUserSample(patch) {
+    if (!this.userSample) return;
+    this.userSample = { ...this.userSample, ...patch };
+    this._rebuildSampleTimelinePeaks();
+    this.hotReloadEvents();
+  }
+
+  clearUserSample() {
+    this.userSample = null;
+    this.stemPeaks.sample = null;
+    this.hotReloadEvents();
+  }
+
+  _rebuildSampleTimelinePeaks() {
+    if (!this.userSample || !this.currentSong) {
+      this.stemPeaks.sample = null;
+      return;
+    }
+    const dur = Math.max(1, this.currentSong.meta.durationSec);
+    const bpmRatio = (this.currentSong.meta.bpm || 120) / Math.max(50, this.userSample.originalBpm || 120);
+    const rate = Math.max(0.5, Math.min(2.0, bpmRatio * Math.pow(2, (this.userSample.semitoneShift || 0) / 12)));
+    const clipDur = Math.max(0.1, ((this.userSample.trimEnd || this.userSample.durationSec) - (this.userSample.trimStart || 0)) / rate);
+    const out = new Float32Array(600);
+    const sp = this.userSample.peaks;
+    for (let b = 0; b < 600; b++) {
+      const t = (b / 600) * dur;
+      if (t < (this.userSample.startSec || 0)) continue;
+      const rel = t - (this.userSample.startSec || 0);
+      if (!this.userSample.loop && rel > clipDur) continue;
+      const frac = (rel % clipDur) / clipDur;
+      out[b] = sp[Math.min(sp.length - 1, Math.floor(frac * sp.length))];
+    }
+    this.stemPeaks.sample = out;
+  }
+
+  /* ================= REFERENCE TRACK A/B COMPARISON ================= */
+  async loadReferenceTrack(file) {
+    await this.ensureReadyCtx();
+    const arr = await file.arrayBuffer();
+    const decoded = await this.ctx.decodeAudioData(arr);
+    const chs = [decoded.getChannelData(0), decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : decoded.getChannelData(0)];
+    const st = measureMasteringStats(chs, decoded.sampleRate);
+    const preset = MASTERING_PRESETS[this.settings.masterPreset] || MASTERING_PRESETS.spotify;
+    const refLufs = st?.lufs ?? -14;
+    const gainMatchDb = Math.max(-12, Math.min(12, +(preset.targetLufs - refLufs).toFixed(1)));
+    this.refTrack = {
+      name: file.name || "Reference Track",
+      buffer: decoded,
+      lufs: refLufs,
+      gainMatchDb,
+    };
+    if (this.playing) await this.play(this.getCurrentTime());
+    return this.refTrack;
+  }
+
+  toggleReferenceAB(force = null) {
+    if (!this.refTrack?.buffer) return false;
+    const next = force !== null ? Boolean(force) : !this.settings.referenceABActive;
+    this.updateSetting("referenceABActive", next);
+    return next;
+  }
+
+  /* ================= TRANSPORT & METERS ================= */
   getCurrentTime() {
     if (!this.playing || !this.ctx) return this.pauseOffset;
     const elapsed = Math.max(0, this.ctx.currentTime - this.playStartedAtCtx);
@@ -781,7 +1486,6 @@ export class SpatialStudioController {
     return target;
   }
 
-  /** ระดับสัญญาณสดต่อแทร็ก (0..1) สำหรับ VU Meter */
   getStemLevels() {
     const out = {};
     for (const sm of STEMS_META) {
@@ -798,7 +1502,6 @@ export class SpatialStudioController {
     return out;
   }
 
-  /** Dual L/R Master VU + Stereo Phase Correlation (-1..+1) */
   getMasterMeters() {
     if (!this.activeGraph?.analyserL || !this.activeGraph?.analyserR || !this.playing) {
       return { left: 0, right: 0, corr: 1 };
@@ -820,7 +1523,7 @@ export class SpatialStudioController {
     return { left, right, corr };
   }
 
-  /** Live Interactive Triggers (Pads / Piano Roll / Smart Chords) */
+  /* ================= LIVE TRIGGERS ================= */
   async triggerLiveDrum(type, vel = 0.85) {
     await this.ensureReadyCtx();
     if (!this.liveTriggerBus) return;
@@ -839,8 +1542,13 @@ export class SpatialStudioController {
     triggerLiveChord(this.ctx, this.liveTriggerBus, midis, dur, vel);
   }
 
-  /** เรนเดอร์ Offline 48 kHz (2.0 / Binaural / 5.1 / 7.1 หรือ Solo Stem) + เข้ารหัส 16/24/32-bit WAVE_FORMAT_EXTENSIBLE */
-  async renderExportWav({ layout = this.settings.layout, bitDepth = this.settings.bitDepth, maxSeconds = null, soloStemId = null } = {}) {
+  /* ================= OFFLINE MASTERING RENDER (SHARED BY WAV / MP3 / FLAC / ZIP) ================= */
+  async renderExportAudio({
+    layout = this.settings.layout,
+    maxSeconds = null,
+    soloStemId = null,
+    masterPreset = this.settings.masterPreset,
+  } = {}) {
     if (!this.currentSong) throw new Error("ยังไม่มีเพลง");
     const spec = LAYOUT_SPECS[layout] || LAYOUT_SPECS.binaural;
     const dur = Math.min(this.currentSong.meta.durationSec, maxSeconds || this.currentSong.meta.durationSec);
@@ -851,14 +1559,20 @@ export class SpatialStudioController {
       keys: makeBufferFromLR(offCtx, this.rawStems.keysL, this.rawStems.keysR),
       guitar: makeBufferFromLR(offCtx, this.rawStems.gtrL, this.rawStems.gtrR),
       strings: makeBufferFromLR(offCtx, this.rawStems.strL, this.rawStems.strR),
+      drumsAcoustic: makeBufferFromLR(offCtx, this.rawStems.drmL, this.rawStems.drmR),
     };
     const g = buildSpatialGraph(offCtx, this.currentSong, offStems, {
       ...this.settings,
+      vocalTakes: this.vocalTakes,
+      userSample: this.userSample,
       layout,
+      masterPreset,
       isOffline: true,
       startOffset: 0,
       playBaseTime: 0,
       soloStemId,
+      metronomeEnabled: false,
+      referenceABActive: false,
     });
 
     const renderedBuf = await offCtx.startRendering();
@@ -869,15 +1583,27 @@ export class SpatialStudioController {
       chArrays.push(renderedBuf.getChannelData(c).slice());
     }
 
-    let stats = measureMasteringStats(chArrays, SR);
-    const targetTpDb = -1.1;
-    if (stats && stats.truePeakDb > targetTpDb) {
-      const scale = Math.pow(10, (targetTpDb - stats.truePeakDb) / 20);
-      for (const ch of chArrays) for (let i = 0; i < ch.length; i++) ch[i] *= scale;
+    let stats = null;
+    let preset = MASTERING_PRESETS[masterPreset] || MASTERING_PRESETS.spotify;
+    if (!soloStemId) {
+      const mRes = applyMasteringTarget(chArrays, SR, masterPreset);
+      stats = mRes.stats;
+      preset = mRes.preset;
+    } else {
       stats = measureMasteringStats(chArrays, SR);
+      if (stats && stats.truePeakDb > -1.1) {
+        const scale = Math.pow(10, (-1.1 - stats.truePeakDb) / 20);
+        for (const ch of chArrays) for (let i = 0; i < ch.length; i++) ch[i] *= scale;
+        stats = measureMasteringStats(chArrays, SR);
+      }
     }
 
-    const wavBytes = encodeWaveExtensible(chArrays, SR, { bitDepth, layout });
-    return { blob: new Blob([wavBytes], { type: "audio/wav" }), wavBytes, stats, spec };
+    return { channels: chArrays, sampleRate: SR, stats, spec, preset };
+  }
+
+  async renderExportWav({ layout = this.settings.layout, bitDepth = this.settings.bitDepth, maxSeconds = null, soloStemId = null, masterPreset = this.settings.masterPreset } = {}) {
+    const r = await this.renderExportAudio({ layout, maxSeconds, soloStemId, masterPreset });
+    const wavBytes = encodeWaveExtensible(r.channels, r.sampleRate, { bitDepth, layout });
+    return { blob: new Blob([wavBytes], { type: "audio/wav" }), wavBytes, stats: r.stats, spec: r.spec, preset: r.preset };
   }
 }

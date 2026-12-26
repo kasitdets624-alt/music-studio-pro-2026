@@ -124,9 +124,13 @@ self.onmessage = async (e) => {
       const [keysL, keysR] = await renderMidiStem(msg.keysMidiBytes, msg.durationSec);
       const [gtrL, gtrR] = await renderMidiStem(msg.guitarMidiBytes, msg.durationSec);
       const [strL, strR] = await renderMidiStem(msg.stringsMidiBytes, msg.durationSec);
+      const [drmL, drmR] = msg.drumsMidiBytes
+        ? await renderMidiStem(msg.drumsMidiBytes, msg.durationSec)
+        : [new Float32Array(0), new Float32Array(0)];
       const keysPeaks = computePeaks(keysL, keysR);
       const gtrPeaks = computePeaks(gtrL, gtrR);
       const strPeaks = computePeaks(strL, strR);
+      const drmPeaks = computePeaks(drmL, drmR);
 
       self.postMessage(
         {
@@ -139,10 +143,13 @@ self.onmessage = async (e) => {
           gtrR: gtrR.buffer,
           strL: strL.buffer,
           strR: strR.buffer,
+          drmL: drmL.buffer,
+          drmR: drmR.buffer,
           peaks: {
             keys: keysPeaks.buffer,
             guitar: gtrPeaks.buffer,
             strings: strPeaks.buffer,
+            drumsAcoustic: drmPeaks.buffer,
           },
         },
         [
@@ -152,9 +159,12 @@ self.onmessage = async (e) => {
           gtrR.buffer,
           strL.buffer,
           strR.buffer,
+          drmL.buffer,
+          drmR.buffer,
           keysPeaks.buffer,
           gtrPeaks.buffer,
           strPeaks.buffer,
+          drmPeaks.buffer,
         ],
       );
     }

@@ -1,10 +1,24 @@
-// Music Studio Pro 2026 — App Wiring (Suno Studio 2.0 + BandLab Studio + Ableton Note + Dolby Atmos UX)
+// Music Studio Pro 2026 — Full Pro DAW Wiring
+// Vocals/Mic/Auto-Tune/Hum-to-Melody · SF3 Realism/Thai Instruments/Amp IR/Groove · Arranger/Automation/Undo-Redo · Parametric EQ/FX Rack/Buses/Mastering/Ref A-B · Web MIDI/Live Rec/MP3/FLAC/ZIP/Video
+
+import {
+  canvasToJpegBytes,
+  createStemsZip,
+  drawStudioCoverArt,
+  encodeFlacLossless,
+  encodeMp3WithId3,
+} from "./audio/encoders.js";
+import { GUITAR_CAB_PRESETS, MASTERING_PRESETS } from "./audio/fx-rack.js";
+import { MidiInputController, quantizeTime } from "./audio/midi-input.js";
 import { STEMS_META, SpatialStudioController } from "./audio/spatial-studio.js";
-import { calcBitrateKbps } from "./audio/wav-hires.js";
+import { exportVisualizerVideo } from "./audio/video-exporter.js";
+import { calcBitrateKbps, encodeWaveExtensible } from "./audio/wav-hires.js";
 import { compose2026Song, exportSongJson, parsePrompt2026, regenerateStem } from "./composer/composer-2026.js";
 import { GENRES_2026, GENRE_2026_LIST, INSTRUMENT_PRESETS, MOOD_MODIFIERS } from "./composer/genres-2026.js";
 import { NOTE_NAMES } from "./composer/theory.js";
+import { createHistoryStack } from "./state/history.js";
 import { createDockViews } from "./ui/dock-views.js";
+import { createFxEqView, createVocalSampleView } from "./ui/studio-panels.js";
 import { createTimelineView } from "./ui/timeline.js";
 
 const STORAGE_KEY = "ms_pro_2026_library_v1";
@@ -20,6 +34,7 @@ const PROMPT_IDEAS = [
 ];
 
 const studio = new SpatialStudioController();
+const history = createHistoryStack(40);
 let currentSong = null;
 let selectedGenreId = "modern-rnb-2026";
 let selectedStemId = "lead";
@@ -28,6 +43,13 @@ let savedLibrary = [];
 let sessionTakes = [];
 let timelineView = null;
 let dockViews = null;
+let fxEqView = null;
+let vocalSampleView = null;
+let midiController = null;
+let liveRecArmed = false;
+const liveRecConfig = { quantize: 0.85, gridDiv: 4 };
+let customCoverImg = null;
+let coverVariantSeed = 0;
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -36,18 +58,24 @@ const els = {
   songTitleInput: $("song-title-input"),
   statusPill: $("status-pill"),
   bitratePill: $("bitrate-pill"),
+  undoBtn: $("undo-btn"),
+  redoBtn: $("redo-btn"),
   rwBtn: $("rw-btn"),
   playBtn: $("play-btn"),
+  recBtn: $("rec-btn"),
   stopBtn: $("stop-btn"),
   loopBtn: $("loop-btn"),
+  metroBtn: $("metro-btn"),
   barReadout: $("bar-readout"),
   timeReadout: $("time-readout"),
   bpmInput: $("bpm-input"),
+  timeSigSelect: $("timesig-select"),
   keySelect: $("key-select"),
   curSectionBadge: $("cur-section-badge"),
   curChordBadge: $("cur-chord-badge"),
   tbVuL: $("tb-vu-l"),
   tbVuR: $("tb-vu-r"),
+  refAbTopBtn: $("ref-ab-top-btn"),
   layoutQuickBtn: $("layout-quick-btn"),
   exportOpenBtn: $("export-open-btn"),
   loadBanner: $("load-banner"),
@@ -68,18 +96,35 @@ const els = {
   inspectorContent: $("inspector-content"),
   timelineRoot: $("timeline-root"),
   dockMixer: $("dock-mixer"),
+  dockFxEq: $("dock-fxeq"),
+  dockVocal: $("dock-vocal"),
   dockSpatial: $("dock-spatial"),
   dockEditor: $("dock-editor"),
   dockPads: $("dock-pads"),
   dockLoopPill: $("dock-loop-pill"),
   exportModal: $("export-modal"),
   exportCloseBtn: $("export-close-btn"),
+  expCoverCanvas: $("exp-cover-canvas"),
+  expCoverFile: $("exp-cover-file"),
+  expCoverUploadBtn: $("exp-cover-upload-btn"),
+  expCoverGenBtn: $("exp-cover-gen-btn"),
+  expMetaTitle: $("exp-meta-title"),
+  expMetaArtist: $("exp-meta-artist"),
+  expMetaAlbum: $("exp-meta-album"),
+  expMetaYear: $("exp-meta-year"),
   expLayout: $("exp-layout"),
+  expMasterPreset: $("exp-master-preset"),
   expBitdepth: $("exp-bitdepth"),
+  expVidAspect: $("exp-vid-aspect"),
+  expVidDur: $("exp-vid-dur"),
   expSpecSummary: $("exp-spec-summary"),
   expMasterBtn: $("exp-master-btn"),
+  expMp3Btn: $("exp-mp3-btn"),
+  expFlacBtn: $("exp-flac-btn"),
   expStemSel: $("exp-stem-sel"),
   expStemBtn: $("exp-stem-btn"),
+  expZipBtn: $("exp-zip-btn"),
+  expVidBtn: $("exp-vid-btn"),
   expMidBtn: $("exp-mid-btn"),
   expJsonBtn: $("exp-json-btn"),
   expStatsBox: $("exp-stats-box"),
@@ -114,20 +159,158 @@ function persistSavedLibrary() {
   } catch {}
 }
 
+/* ================= UNDO / REDO SNAPSHOTS ================= */
+function captureSnapshot() {
+  if (!currentSong) return null;
+  return {
+    meta: structuredClone(currentSong.meta),
+    drums: structuredClone(currentSong.drums),
+    kickTimes: currentSong.kickTimes.slice(),
+    bass: structuredClone(currentSong.bass),
+    lead: structuredClone(currentSong.lead),
+    pads: structuredClone(currentSong.pads),
+    arp: structuredClone(currentSong.arp),
+    fx: structuredClone(currentSong.fx),
+    automation: structuredClone(currentSong.automation || {}),
+    studioSettings: {
+      masterPreset: studio.settings.masterPreset,
+      guitarCab: studio.settings.guitarCab,
+      acousticDrumBlend: studio.settings.acousticDrumBlend,
+      buses: structuredClone(studio.settings.buses),
+      stemOverrides: structuredClone(studio.settings.stemOverrides),
+    },
+  };
+}
+
+function syncUndoRedoButtons() {
+  const m = history.getMeta();
+  els.undoBtn.disabled = !m.canUndo;
+  els.redoBtn.disabled = !m.canRedo;
+  els.undoBtn.title = m.canUndo ? `เลิกทำ: ${m.undoLabel} (Ctrl+Z)` : "เลิกทำ (Ctrl+Z)";
+  els.redoBtn.title = m.canRedo ? `ทำซ้ำ: ${m.redoLabel} (Ctrl+Shift+Z)` : "ทำซ้ำ (Ctrl+Shift+Z)";
+}
+
+function pushHistory(label = "Edit") {
+  const snap = captureSnapshot();
+  if (snap) history.push(snap, label);
+  syncUndoRedoButtons();
+}
+
+async function restoreSnapshot(snap) {
+  if (!snap || !currentSong) return;
+  const needSf3Reload =
+    snap.meta.genreId !== currentSong.meta.genreId ||
+    snap.meta.bpm !== currentSong.meta.bpm ||
+    snap.meta.keyRoot !== currentSong.meta.keyRoot ||
+    snap.meta.timeSignature !== currentSong.meta.timeSignature ||
+    snap.meta.totalBars !== currentSong.meta.totalBars ||
+    snap.meta.keysProg !== currentSong.meta.keysProg ||
+    snap.meta.guitarProg !== currentSong.meta.guitarProg ||
+    snap.meta.stringsProg !== currentSong.meta.stringsProg ||
+    snap.meta.keyModulation !== currentSong.meta.keyModulation ||
+    snap.meta.dropSilence !== currentSong.meta.dropSilence;
+
+  Object.assign(studio.settings, {
+    masterPreset: snap.studioSettings.masterPreset,
+    guitarCab: snap.studioSettings.guitarCab,
+    acousticDrumBlend: snap.studioSettings.acousticDrumBlend,
+    buses: structuredClone(snap.studioSettings.buses),
+    stemOverrides: structuredClone(snap.studioSettings.stemOverrides),
+  });
+
+  if (needSf3Reload) {
+    const rebuilt = compose2026Song({
+      prompt: snap.meta.prompt,
+      genreId: snap.meta.genreId,
+      keyRoot: snap.meta.keyRoot,
+      bpm: snap.meta.bpm,
+      seed: snap.meta.seed,
+      overrides: {
+        keysProg: snap.meta.keysProg,
+        guitarProg: snap.meta.guitarProg,
+        stringsProg: snap.meta.stringsProg,
+        moods: snap.meta.moods,
+        noLead: snap.meta.noLead,
+        noArp: snap.meta.noArp,
+        timeSignature: snap.meta.timeSignature,
+        dropSilence: snap.meta.dropSilence,
+        keyModulation: snap.meta.keyModulation,
+        tempoRamp: snap.meta.tempoRamp,
+        grooveFeel: snap.meta.grooveFeel,
+        sections: snap.meta.sectionTemplates,
+        customChords: snap.meta.customChords,
+        automation: snap.automation,
+        drumSeed: snap.meta.drumSeed,
+        leadSeed: snap.meta.leadSeed,
+        chordSeed: snap.meta.chordSeed,
+      },
+    });
+    rebuilt.drums = structuredClone(snap.drums);
+    rebuilt.kickTimes = snap.kickTimes.slice();
+    rebuilt.bass = structuredClone(snap.bass);
+    rebuilt.lead = structuredClone(snap.lead);
+    rebuilt.automation = structuredClone(snap.automation);
+    await applyLoadedSong(rebuilt, { preserveOverrides: true, skipHistory: true });
+  } else {
+    currentSong.meta = structuredClone(snap.meta);
+    currentSong.drums = structuredClone(snap.drums);
+    currentSong.kickTimes = snap.kickTimes.slice();
+    currentSong.bass = structuredClone(snap.bass);
+    currentSong.lead = structuredClone(snap.lead);
+    currentSong.pads = structuredClone(snap.pads);
+    currentSong.arp = structuredClone(snap.arp);
+    currentSong.fx = structuredClone(snap.fx);
+    currentSong.automation = structuredClone(snap.automation);
+    await studio.hotReloadEvents();
+    timelineView?.setSong(currentSong);
+    dockViews?.setSong(currentSong);
+    fxEqView?.render();
+    vocalSampleView?.render();
+    renderInspector();
+  }
+  els.timeSigSelect.value = currentSong.meta.timeSignature || "4/4";
+  els.bpmInput.value = String(currentSong.meta.bpm);
+  dockViews?.syncMasterPreset(studio.settings.masterPreset);
+  updateBitrateUI();
+  syncUndoRedoButtons();
+}
+
+function getReleaseMetadata() {
+  const m = currentSong?.meta || {};
+  return {
+    title: els.expMetaTitle.value.trim() || m.title || "Music Studio Pro 2026",
+    artist: els.expMetaArtist.value.trim() || "Music Studio Pro 2026",
+    album: els.expMetaAlbum.value.trim() || "2026 Studio Sessions",
+    year: els.expMetaYear.value || "2026",
+    genre: m.genreName || "Electronic",
+    bpm: m.bpm || 112,
+    key: m.keyName || "A Major",
+    accent: ["#f97316", "#ec4899", "#38bdf8", "#10b981", "#a855f7"][coverVariantSeed % 5] || m.genreAccent || "#f97316",
+  };
+}
+
+function refreshCoverPreview() {
+  if (!els.expCoverCanvas) return;
+  drawStudioCoverArt(els.expCoverCanvas, getReleaseMetadata(), customCoverImg);
+}
+
 function updateBitrateUI() {
   const bd = Number(els.expBitdepth.value) || 24;
   const lay = studio.settings.layout;
+  const mp = MASTERING_PRESETS[studio.settings.masterPreset] || MASTERING_PRESETS.spotify;
   const kbps = calcBitrateKbps(48000, bd, lay);
   const chCount = lay === "7.1" ? 8 : lay === "5.1" ? 6 : 2;
-  els.bitratePill.textContent = `48 kHz · ${bd}-bit · ${LAYOUT_LABEL[lay]} · ${kbps.toLocaleString()} kbps`;
+  els.bitratePill.textContent = `48 kHz · ${bd}-bit · ${LAYOUT_LABEL[lay]} · ${mp.short}`;
   els.layoutQuickBtn.textContent = LAYOUT_LABEL[lay];
   els.expLayout.value = lay;
-  els.expSpecSummary.textContent = `48 kHz · ${bd}-bit · ${chCount} ch · ${kbps.toLocaleString()} kbps`;
+  els.expMasterPreset.value = mp.id;
+  els.expSpecSummary.textContent = `48 kHz · ${bd}-bit · ${chCount} ch · ${kbps.toLocaleString()} kbps · ${mp.label}`;
 }
 
 function setTransportEnabled(enabled) {
   els.rwBtn.disabled = !enabled;
   els.playBtn.disabled = !enabled;
+  els.recBtn.disabled = !enabled;
   els.stopBtn.disabled = !enabled;
   els.exportOpenBtn.disabled = !enabled;
 }
@@ -217,6 +400,8 @@ function switchDockTab(tabId) {
   for (const p of document.querySelectorAll(".dock-pane")) {
     p.classList.toggle("active", p.id === `dock-${tabId}`);
   }
+  if (tabId === "fxeq") fxEqView?.render();
+  if (tabId === "vocal") vocalSampleView?.render();
 }
 
 function renderLibrary() {
@@ -284,14 +469,14 @@ function renderInspector() {
   head.innerHTML = `<span style="font-size:1.3rem">${sm.icon}</span><div><strong>${sm.label}</strong><small>${sm.desc}</small></div>`;
   els.inspectorContent.appendChild(head);
 
-  // Real SF3 Instrument Preset Swapper (keys, guitar, pads->strings)
+  // Real SF3 Instrument Preset Swapper (including Thai/Cultural instruments!)
   const presetKind = sm.id === "keys" ? "keys" : sm.id === "guitar" ? "guitar" : sm.id === "pads" ? "strings" : null;
   if (presetKind && currentSong) {
     const blk = document.createElement("label");
     blk.className = "field-blk";
     const lbl = document.createElement("span");
     lbl.className = "blk-lbl";
-    lbl.textContent = "เปลี่ยนเสียงเครื่องดนตรีจริง (SF3 Preset)";
+    lbl.textContent = "เปลี่ยนเสียงเครื่องดนตรีจริง (SF3 / เครื่องดนตรีไทย)";
     const sel = document.createElement("select");
     const curProg = presetKind === "keys" ? currentSong.meta.keysProg : presetKind === "guitar" ? currentSong.meta.guitarProg : currentSong.meta.stringsProg;
     for (const pr of INSTRUMENT_PRESETS[presetKind]) {
@@ -304,13 +489,36 @@ function renderInspector() {
     sel.addEventListener("change", async () => {
       const prog = Number(sel.value);
       const ovKey = presetKind === "keys" ? "keysProg" : presetKind === "guitar" ? "guitarProg" : "stringsProg";
-      await reloadWithOverrides({ [ovKey]: prog });
+      await reloadWithOverrides({ [ovKey]: prog }, `Change ${sm.short} Preset`);
     });
     blk.append(lbl, sel);
     els.inspectorContent.appendChild(blk);
   }
 
-  // 3-Band EQ (Zero-Glitch Live AudioParam!)
+  // Guitar Amp & Cab IR Quick Selector right in Inspector too
+  if (sm.id === "guitar") {
+    const blk = document.createElement("label");
+    blk.className = "field-blk";
+    const lbl = document.createElement("span");
+    lbl.className = "blk-lbl";
+    lbl.textContent = "Guitar Amp & Cabinet IR";
+    const sel = document.createElement("select");
+    for (const p of GUITAR_CAB_PRESETS) {
+      const o = document.createElement("option");
+      o.value = p.id;
+      o.textContent = p.label;
+      if (studio.settings.guitarCab === p.id) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.addEventListener("change", () => {
+      studio.updateSetting("guitarCab", sel.value);
+      fxEqView?.render();
+      pushHistory("Guitar Cab IR");
+    });
+    blk.append(lbl, sel);
+    els.inspectorContent.appendChild(blk);
+  }
+
   const mkSlider = (label, min, max, val, unit, onInput, fmt = (v) => `${v}${unit}`) => {
     const l = document.createElement("label");
     l.className = "insp-sl";
@@ -333,15 +541,22 @@ function renderInspector() {
     return l;
   };
 
-  els.inspectorContent.appendChild(mkSlider("Low EQ (180 Hz)", -12, 12, ov.eqLow ?? 0, " dB", (v) => studio.updateStemOverride(sm.id, { eqLow: v })));
-  els.inspectorContent.appendChild(mkSlider("Mid EQ (1.2 kHz)", -12, 12, ov.eqMid ?? 0, " dB", (v) => studio.updateStemOverride(sm.id, { eqMid: v })));
-  els.inspectorContent.appendChild(mkSlider("Air EQ (6.5 kHz)", -12, 12, ov.eqHigh ?? 0, " dB", (v) => studio.updateStemOverride(sm.id, { eqHigh: v })));
+  const bands = studio.getStemEqBands(sm.id);
+  els.inspectorContent.appendChild(mkSlider("Low EQ (180 Hz)", -12, 12, Math.round(bands[1].gain), " dB", (v) => { studio.updateStemOverride(sm.id, { eqLow: v }); fxEqView?.render(); }));
+  els.inspectorContent.appendChild(mkSlider("Mid EQ (850 Hz)", -12, 12, Math.round(bands[2].gain), " dB", (v) => { studio.updateStemOverride(sm.id, { eqMid: v }); fxEqView?.render(); }));
+  els.inspectorContent.appendChild(mkSlider("Air EQ (7.2 kHz)", -12, 12, Math.round(bands[4].gain), " dB", (v) => { studio.updateStemOverride(sm.id, { eqHigh: v }); fxEqView?.render(); }));
   els.inspectorContent.appendChild(mkSlider("Reverb Send", 0, 100, Math.round((ov.wet ?? defSp.wet ?? 0.3) * 100), "%", (v) => studio.updateStemOverride(sm.id, { wet: v / 100 })));
 
-  // 3D Position sliders
+  const openFxBtn = document.createElement("button");
+  openFxBtn.type = "button";
+  openFxBtn.className = "btn ghost full small";
+  openFxBtn.textContent = "🎛 เปิด Visual Parametric EQ & FX Rack";
+  openFxBtn.addEventListener("click", () => switchDockTab("fxeq"));
+  els.inspectorContent.appendChild(openFxBtn);
+
   const posLbl = document.createElement("div");
   posLbl.className = "blk-lbl";
-  posLbl.textContent = "ตำแหน่ง 3D Atmos (X / Y / Z)";
+  posLbl.textContent = "ตำแหน่ง 3D Atmos (X / Z)";
   els.inspectorContent.appendChild(posLbl);
   els.inspectorContent.appendChild(mkSlider("X (ซ้าย ↔ ขวา)", -28, 28, Math.round((ov.x ?? defSp.x) * 10), "", (v) => {
     studio.updateStemOverride(sm.id, { x: v / 10 });
@@ -366,17 +581,20 @@ function renderInspector() {
   soloExpBtn.className = "btn primary full small";
   soloExpBtn.textContent = `⬇ Export แทร็ก ${sm.short} (.WAV)`;
   soloExpBtn.disabled = !studio.workerReady;
-  soloExpBtn.addEventListener("click", async () => {
+  soloExpBtn.addEventListener("click", () => {
     els.expStemSel.value = sm.id;
+    refreshCoverPreview();
     els.exportModal.classList.remove("hidden");
   });
   els.inspectorContent.appendChild(soloExpBtn);
 }
 
-async function applyLoadedSong(song, { preserveOverrides = false } = {}) {
+async function applyLoadedSong(song, { preserveOverrides = false, skipHistory = false, historyLabel = "Generate Song" } = {}) {
   currentSong = song;
   const m = song.meta;
   els.songTitleInput.value = m.title;
+  els.expMetaTitle.value = m.title;
+  els.timeSigSelect.value = m.timeSignature || "4/4";
   els.curSectionBadge.textContent = m.sections[0]?.shortLabel || "Intro";
   els.curChordBadge.textContent = m.chords[0]?.symbol || "-";
   els.timeReadout.textContent = `0:00 / ${fmtTime(m.durationSec)}`;
@@ -396,14 +614,29 @@ async function applyLoadedSong(song, { preserveOverrides = false } = {}) {
     sessionTakes = sessionTakes.slice(0, 8);
   }
 
+  if (!skipHistory) {
+    if (!history.canUndo() && history.getMeta().depth === 0 && !preserveOverrides) {
+      history.init(captureSnapshot(), historyLabel);
+    } else {
+      pushHistory(historyLabel);
+    }
+    syncUndoRedoButtons();
+  }
+
   renderLibrary();
   renderInspector();
   timelineView?.setSong(song);
   dockViews?.setSong(song);
+  fxEqView?.render();
+  vocalSampleView?.render();
+  refreshCoverPreview();
 
   if (studio.workerReady) {
     setTransportEnabled(false);
     await studio.loadSong(song, (txt) => { els.stemStatus.textContent = txt; }, { preserveOverrides });
+    studio.reprocessVocalAutoTune();
+    studio._rebuildVocalTimelinePeaks();
+    studio._rebuildSampleTimelinePeaks();
     timelineView?.redraw();
     setTransportEnabled(true);
   }
@@ -424,6 +657,7 @@ async function generateAndLoad({ usePrompt = false } = {}) {
   const keyRoot = keyRaw === "" ? null : Number(keyRaw);
   const bpm = Number(els.bpmInput.value) || GENRES_2026[selectedGenreId].bpm;
   const seed = Number(els.seedInput.value) || 2026;
+  const timeSignature = els.timeSigSelect.value || "4/4";
 
   const song = compose2026Song({
     prompt,
@@ -431,12 +665,16 @@ async function generateAndLoad({ usePrompt = false } = {}) {
     keyRoot,
     bpm,
     seed,
-    overrides: { moods: [...activeMoods], noLead: activeMoods.has("instrumental") },
+    overrides: {
+      moods: [...activeMoods],
+      noLead: activeMoods.has("instrumental"),
+      timeSignature,
+    },
   });
-  await applyLoadedSong(song);
+  await applyLoadedSong(song, { historyLabel: `Compose ${song.meta.genreName}` });
 }
 
-async function reloadWithOverrides(patch) {
+async function reloadWithOverrides(patch, historyLabel = "Arrange Edit") {
   if (!currentSong) return;
   const m = currentSong.meta;
   const song = compose2026Song({
@@ -452,20 +690,30 @@ async function reloadWithOverrides(patch) {
       moods: m.moods,
       noLead: m.noLead,
       noArp: m.noArp,
+      timeSignature: m.timeSignature,
+      dropSilence: m.dropSilence,
+      keyModulation: m.keyModulation,
+      tempoRamp: m.tempoRamp,
+      grooveFeel: m.grooveFeel,
+      humanizeMs: m.humanizeMs,
+      humanizeVel: m.humanizeVel,
+      sections: m.sectionTemplates,
+      customChords: m.customChords,
+      automation: currentSong.automation,
       drumSeed: m.drumSeed,
       leadSeed: m.leadSeed,
       chordSeed: m.chordSeed,
       ...patch,
     },
   });
-  await applyLoadedSong(song, { preserveOverrides: true });
+  await applyLoadedSong(song, { preserveOverrides: true, historyLabel });
 }
 
 async function handleRemixStem(kind) {
   if (!currentSong) return;
   const next = regenerateStem(currentSong, kind);
   els.stemStatus.textContent = `กำลังรีมิกซ์เฉพาะ ${kind}...`;
-  await applyLoadedSong(next, { preserveOverrides: true });
+  await applyLoadedSong(next, { preserveOverrides: true, historyLabel: `Remix ${kind}` });
 }
 
 function handleSelectStem(stemId) {
@@ -473,7 +721,79 @@ function handleSelectStem(stemId) {
   timelineView?.syncSelected();
   timelineView?.redraw();
   dockViews?.syncMixerControls();
+  fxEqView?.render();
   renderInspector();
+}
+
+/* ================= LIVE MIDI / PADS QUANTIZED RECORDING ================= */
+function recordLiveDrumEvent(type, vel = 0.88) {
+  if (!liveRecArmed || !currentSong) return;
+  const tRaw = studio.getCurrentTime();
+  const spBeat = 60 / (currentSong.meta.bpm || 120);
+  const qTime = quantizeTime(tRaw, spBeat, liveRecConfig.gridDiv, liveRecConfig.quantize);
+  currentSong.drums.push({ type, time: qTime, vel, pan: 0 });
+  currentSong.drums.sort((a, b) => a.time - b.time);
+  if (type === "kick") {
+    currentSong.kickTimes.push(qTime);
+    currentSong.kickTimes.sort((a, b) => a - b);
+  }
+  timelineView?.redraw();
+  dockViews?.refreshEditor();
+}
+
+function recordLiveNoteEvent(midi, vel = 0.78) {
+  if (!liveRecArmed || !currentSong) return;
+  const tRaw = studio.getCurrentTime();
+  const spBeat = 60 / (currentSong.meta.bpm || 120);
+  const qTime = quantizeTime(tRaw, spBeat, liveRecConfig.gridDiv, liveRecConfig.quantize);
+  const targetArr = selectedStemId === "bass" ? currentSong.bass : currentSong.lead;
+  targetArr.push({
+    time: qTime,
+    dur: +(spBeat * 0.48).toFixed(3),
+    midi,
+    vel,
+    vowel: "a",
+    slideFrom: null,
+  });
+  targetArr.sort((a, b) => a.time - b.time);
+  timelineView?.redraw();
+  dockViews?.refreshEditor();
+}
+
+async function toggleLiveRec() {
+  if (!currentSong || !studio.workerReady) return;
+  if (liveRecArmed) {
+    liveRecArmed = false;
+    els.recBtn.classList.remove("recording");
+    dockViews?.syncLiveRecState(false);
+    pushHistory("Live MIDI/Pad Recording");
+    await studio.hotReloadEvents();
+    return;
+  }
+  liveRecArmed = true;
+  els.recBtn.classList.add("recording");
+  dockViews?.syncLiveRecState(true);
+  if (!studio.playing) {
+    if (studio.settings.countInBars > 0) {
+      els.stemStatus.textContent = "Count-in กำลังเริ่ม...";
+      await studio.runCountIn(studio.settings.countInBars, (rem) => {
+        els.stemStatus.textContent = `Count-In: ${rem}...`;
+      });
+    }
+    els.stemStatus.textContent = "🔴 กำลังบันทึก Live MIDI / Pads (Quantize ON)";
+    await studio.play();
+  }
+}
+
+function syncRefTopButton() {
+  if (!studio.refTrack) {
+    els.refAbTopBtn.classList.add("hidden");
+    return;
+  }
+  els.refAbTopBtn.classList.remove("hidden");
+  const isRef = Boolean(studio.settings.referenceABActive);
+  els.refAbTopBtn.textContent = isRef ? "Ref: B (REF)" : "Ref: A (MIX)";
+  els.refAbTopBtn.classList.toggle("active-warn", isRef);
 }
 
 function loopUi() {
@@ -481,8 +801,9 @@ function loopUi() {
     const t = studio.getCurrentTime();
     const dur = currentSong.meta.durationSec;
     const secPerBar = currentSong.meta.secPerBar || 2.4;
+    const bpb = currentSong.meta.beatsPerBar || 4;
     const barIdx = Math.min(currentSong.meta.totalBars, Math.floor(t / secPerBar) + 1);
-    const beatIdx = Math.min(4, Math.floor(((t % secPerBar) / secPerBar) * 4) + 1);
+    const beatIdx = Math.min(bpb, Math.floor(((t % secPerBar) / secPerBar) * bpb) + 1);
 
     els.barReadout.textContent = `${String(barIdx).padStart(2, "0")}:${beatIdx}`;
     els.timeReadout.textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
@@ -504,6 +825,7 @@ function loopUi() {
 
     timelineView?.updateFrame(t, levels);
     dockViews?.updateMeters(t, levels, mm);
+    if (els.dockFxEq.classList.contains("active")) fxEqView?.updateMeters();
   }
   requestAnimationFrame(loopUi);
 }
@@ -515,7 +837,7 @@ async function boot() {
   renderGenreCards();
   renderMoodChips();
 
-  // Populate Export Solo Stem Dropdown
+  // Populate Export Solo Stem Dropdown (all 10 stems!)
   els.expStemSel.innerHTML = "";
   for (const sm of STEMS_META) {
     const o = document.createElement("option");
@@ -541,6 +863,18 @@ async function boot() {
         studio.seek(sec.startSec);
       }
     },
+    onArrangeChange: (patch, label) => reloadWithOverrides(patch, label),
+    onAutomationChange: (label) => pushHistory(label),
+    onDropAudioFile: async (file) => {
+      try {
+        await studio.importUserSample(file);
+        timelineView?.redraw();
+        vocalSampleView?.render();
+        switchDockTab("vocal");
+      } catch (err) {
+        els.stemStatus.textContent = `นำเข้าไฟล์เสียงไม่สำเร็จ: ${err.message}`;
+      }
+    },
   });
 
   dockViews = createDockViews({
@@ -558,12 +892,60 @@ async function boot() {
     },
     onMixerSync: () => timelineView?.syncControls(),
     onRemixStem: handleRemixStem,
-    onSongDataMutated: () => timelineView?.redraw(),
+    onSongDataMutated: () => {
+      timelineView?.redraw();
+      pushHistory("Piano Roll / Pattern Edit");
+    },
+    onLiveDrumHit: (type, vel) => recordLiveDrumEvent(type, vel),
+    onLiveNoteHit: (midi, vel) => recordLiveNoteEvent(midi, vel),
+    onMasterPresetChange: () => updateBitrateUI(),
+    onReferenceStateChange: () => syncRefTopButton(),
+    onMidiSelect: (id) => midiController?.selectInput(id),
+    onRecToggle: () => toggleLiveRec(),
+    getLiveRecConfig: () => liveRecConfig,
   });
+
+  fxEqView = createFxEqView({
+    rootEl: els.dockFxEq,
+    studio,
+    getSelectedStem: () => selectedStemId,
+    onStemMutated: (label) => {
+      renderInspector();
+      pushHistory(label || "EQ/FX Edit");
+    },
+  });
+
+  vocalSampleView = createVocalSampleView({
+    rootEl: els.dockVocal,
+    studio,
+    getSong: () => currentSong,
+    onSongMutated: (label) => {
+      timelineView?.redraw();
+      dockViews?.refreshEditor();
+      pushHistory(label || "Vocal/Sample Edit");
+    },
+    onApplyChords: (chordSpecs) => {
+      reloadWithOverrides({ customChords: chordSpecs }, "Apply Hum-to-Melody Chords");
+    },
+  });
+
+  // Web MIDI API Hardware Controller
+  midiController = new MidiInputController({
+    onNoteOn: ({ midi, vel }) => {
+      studio.triggerLiveNote(midi, 0.55, vel);
+      recordLiveNoteEvent(midi, vel);
+    },
+    onDrumHit: ({ type, vel }) => {
+      studio.triggerLiveDrum(type, vel);
+      recordLiveDrumEvent(type, vel);
+    },
+    onStateChange: (info) => dockViews?.syncMidiState(info),
+  });
+  midiController.init();
 
   updateBitrateUI();
 
-  // Sidebar & Dock Tab Listeners
+  // Sidebar & Dock Tabs
   for (const b of document.querySelectorAll(".side-tab")) {
     b.addEventListener("click", () => switchSideTab(b.dataset.side));
   }
@@ -575,16 +957,51 @@ async function boot() {
     setTimeout(() => timelineView?.redraw(), 50);
   });
 
-  // Transport Listeners
+let restorePromise = Promise.resolve();
+async function runUndo() {
+  const prev = history.undo();
+  syncUndoRedoButtons();
+  if (!prev) return false;
+  restorePromise = restorePromise.then(() => restoreSnapshot(prev.state));
+  await restorePromise;
+  return true;
+}
+
+async function runRedo() {
+  const next = history.redo();
+  syncUndoRedoButtons();
+  if (!next) return false;
+  restorePromise = restorePromise.then(() => restoreSnapshot(next.state));
+  await restorePromise;
+  return true;
+}
+
+  // Transport, Undo/Redo, Record, Metronome, Time Sig, Ref A/B
+  els.undoBtn.addEventListener("click", () => { runUndo(); });
+  els.redoBtn.addEventListener("click", () => { runRedo(); });
   els.rwBtn.addEventListener("click", () => studio.seek(studio.loopRegion ? studio.loopRegion.startSec : 0));
   els.playBtn.addEventListener("click", async () => {
     if (studio.playing) studio.pause();
     else await studio.play();
   });
-  els.stopBtn.addEventListener("click", () => studio.stop());
+  els.recBtn.addEventListener("click", () => toggleLiveRec());
+  els.stopBtn.addEventListener("click", () => {
+    if (liveRecArmed) toggleLiveRec();
+    studio.stop();
+  });
   els.loopBtn.addEventListener("click", () => {
     studio.loop = !studio.loop;
     els.loopBtn.classList.toggle("on", studio.loop);
+  });
+  els.metroBtn.addEventListener("click", () => {
+    const on = !studio.settings.metronomeEnabled;
+    studio.updateSetting("metronomeEnabled", on);
+    els.metroBtn.classList.toggle("on", on);
+  });
+  els.refAbTopBtn.addEventListener("click", () => {
+    studio.toggleReferenceAB();
+    syncRefTopButton();
+    dockViews?.syncRefAbState();
   });
   els.layoutQuickBtn.addEventListener("click", () => {
     const idx = LAYOUT_ORDER.indexOf(studio.settings.layout);
@@ -594,7 +1011,7 @@ async function boot() {
     updateBitrateUI();
   });
 
-  // Song generation listeners
+  // Song Generation & Global Tempo/Key/TimeSig
   els.genBtn.addEventListener("click", () => generateAndLoad({ usePrompt: true }));
   els.remixBtn.addEventListener("click", () => {
     els.seedInput.value = String(Math.floor(1000 + Math.random() * 90000));
@@ -612,8 +1029,13 @@ async function boot() {
   });
   els.bpmInput.addEventListener("change", () => generateAndLoad());
   els.keySelect.addEventListener("change", () => generateAndLoad());
+  els.timeSigSelect.addEventListener("change", () => reloadWithOverrides({ timeSignature: els.timeSigSelect.value }, `Time Sig ${els.timeSigSelect.value}`));
   els.songTitleInput.addEventListener("change", () => {
-    if (currentSong) currentSong.meta.title = els.songTitleInput.value.trim() || currentSong.meta.title;
+    if (currentSong) {
+      currentSong.meta.title = els.songTitleInput.value.trim() || currentSong.meta.title;
+      els.expMetaTitle.value = currentSong.meta.title;
+      refreshCoverPreview();
+    }
   });
 
   els.saveProjBtn.addEventListener("click", () => {
@@ -634,9 +1056,10 @@ async function boot() {
     renderLibrary();
   });
 
-  // Export Modal
+  // Export & Release Studio Modal
   els.exportOpenBtn.addEventListener("click", () => {
     updateBitrateUI();
+    refreshCoverPreview();
     els.exportModal.classList.remove("hidden");
   });
   els.exportCloseBtn.addEventListener("click", () => els.exportModal.classList.add("hidden"));
@@ -648,10 +1071,38 @@ async function boot() {
     dockViews?.syncSpatialControls();
     updateBitrateUI();
   });
+  els.expMasterPreset.addEventListener("change", () => {
+    studio.updateSetting("masterPreset", els.expMasterPreset.value);
+    dockViews?.syncMasterPreset(els.expMasterPreset.value);
+    updateBitrateUI();
+  });
   els.expBitdepth.addEventListener("change", () => {
     studio.settings.bitDepth = Number(els.expBitdepth.value) || 24;
     updateBitrateUI();
   });
+
+  // Cover Art Upload & Auto-Gen
+  els.expCoverUploadBtn.addEventListener("click", () => els.expCoverFile.click());
+  els.expCoverFile.addEventListener("change", () => {
+    const f = els.expCoverFile.files?.[0];
+    if (!f) return;
+    const img = new Image();
+    img.onload = () => { customCoverImg = img; refreshCoverPreview(); };
+    img.src = URL.createObjectURL(f);
+  });
+  els.expCoverGenBtn.addEventListener("click", () => {
+    customCoverImg = null;
+    coverVariantSeed++;
+    refreshCoverPreview();
+  });
+  for (const inp of [els.expMetaTitle, els.expMetaArtist, els.expMetaAlbum, els.expMetaYear]) {
+    inp.addEventListener("input", refreshCoverPreview);
+  }
+
+  const showStats = (prefix, r, extra = "") => {
+    els.expStatsBox.classList.remove("hidden");
+    els.expStatsBox.textContent = `${prefix}${r.spec.channels}ch · 48kHz · ${r.stats.lufs} LUFS (${r.preset?.short || ""}) · TP ${r.stats.truePeakDb} dBTP · Corr ${r.stats.stereoCorr} · LowMono ${r.stats.lowEndCorr}${extra}`;
+  };
 
   const runWavExport = async (soloStemId = null) => {
     if (!currentSong || !studio.workerReady) return;
@@ -662,9 +1113,8 @@ async function boot() {
     try {
       const bitDepth = Number(els.expBitdepth.value) || 24;
       const layout = els.expLayout.value;
-      const r = await studio.renderExportWav({ layout, bitDepth, soloStemId });
-      els.expStatsBox.classList.remove("hidden");
-      els.expStatsBox.textContent = `${soloStemId ? `[STEM: ${soloStemId.toUpperCase()}] ` : ""}${r.spec.channels}ch · 48kHz/${bitDepth}-bit · ${r.stats.lufs} LUFS · TP ${r.stats.truePeakDb} dBTP · Corr ${r.stats.stereoCorr} · LowMono ${r.stats.lowEndCorr}`;
+      const r = await studio.renderExportWav({ layout, bitDepth, soloStemId, masterPreset: els.expMasterPreset.value });
+      showStats(soloStemId ? `[STEM: ${soloStemId.toUpperCase()}] ` : "[WAV] ", r, ` · ${bitDepth}-bit`);
       const suffix = soloStemId ? `-stem-${soloStemId}` : "";
       downloadBlob(r.blob, `${currentSong.meta.genreId}${suffix}-${layout}-${bitDepth}bit-48k.wav`);
     } finally {
@@ -675,6 +1125,120 @@ async function boot() {
 
   els.expMasterBtn.addEventListener("click", () => runWavExport(null));
   els.expStemBtn.addEventListener("click", () => runWavExport(els.expStemSel.value));
+
+  // MP3 320 kbps + ID3v2.3 + Embedded Cover Art
+  els.expMp3Btn.addEventListener("click", async () => {
+    if (!currentSong || !studio.workerReady) return;
+    const orig = els.expMp3Btn.textContent;
+    els.expMp3Btn.disabled = true;
+    els.expMp3Btn.textContent = "กำลังเข้ารหัส .MP3...";
+    try {
+      const r = await studio.renderExportAudio({ layout: els.expLayout.value, masterPreset: els.expMasterPreset.value });
+      const meta = getReleaseMetadata();
+      const coverBytes = await canvasToJpegBytes(els.expCoverCanvas, 0.86);
+      const mp3Bytes = encodeMp3WithId3(r.channels, r.sampleRate, { kbps: 320, metadata: meta, coverBytes, coverMime: "image/jpeg" });
+      showStats("[MP3 320k + ID3v2] ", r, ` · ${(mp3Bytes.length / 1048576).toFixed(2)} MB`);
+      downloadBlob(new Blob([mp3Bytes], { type: "audio/mpeg" }), `${currentSong.meta.genreId}-320k.mp3`);
+    } finally {
+      els.expMp3Btn.disabled = false;
+      els.expMp3Btn.textContent = orig;
+    }
+  });
+
+  // FLAC Lossless + VORBIS_COMMENT + PICTURE Cover Art
+  els.expFlacBtn.addEventListener("click", async () => {
+    if (!currentSong || !studio.workerReady) return;
+    const orig = els.expFlacBtn.textContent;
+    els.expFlacBtn.disabled = true;
+    els.expFlacBtn.textContent = "กำลังเข้ารหัส .FLAC...";
+    try {
+      const bitDepth = Number(els.expBitdepth.value) === 24 ? 24 : 16;
+      const r = await studio.renderExportAudio({ layout: els.expLayout.value, masterPreset: els.expMasterPreset.value });
+      const meta = getReleaseMetadata();
+      const coverBytes = await canvasToJpegBytes(els.expCoverCanvas, 0.86);
+      const flacBytes = encodeFlacLossless(r.channels, r.sampleRate, { bitDepth, metadata: meta, coverBytes, coverMime: "image/jpeg" });
+      showStats(`[FLAC ${bitDepth}-bit Lossless] `, r, ` · ${(flacBytes.length / 1048576).toFixed(2)} MB`);
+      downloadBlob(new Blob([flacBytes], { type: "audio/flac" }), `${currentSong.meta.genreId}-${bitDepth}bit-48k.flac`);
+    } finally {
+      els.expFlacBtn.disabled = false;
+      els.expFlacBtn.textContent = orig;
+    }
+  });
+
+  // 1-Click ZIP All Stems (Master + Active Stems WAV + MIDI + JSON + Cover)
+  els.expZipBtn.addEventListener("click", async () => {
+    if (!currentSong || !studio.workerReady) return;
+    const orig = els.expZipBtn.textContent;
+    els.expZipBtn.disabled = true;
+    try {
+      const files = {};
+      const layout = els.expLayout.value;
+      const bitDepth = Number(els.expBitdepth.value) === 16 ? 16 : 24;
+      const base = currentSong.meta.genreId;
+
+      els.expZipBtn.textContent = "ZIP: Master...";
+      const masterRes = await studio.renderExportAudio({ layout, masterPreset: els.expMasterPreset.value });
+      files[`${base}-MASTER-${layout}-${bitDepth}bit.wav`] = encodeWaveExtensible(masterRes.channels, masterRes.sampleRate, { bitDepth, layout });
+
+      const activeStems = STEMS_META.filter((s) => {
+        if (s.id === "vocal") return studio.vocalTakes.some((t) => t.active);
+        if (s.id === "sample") return Boolean(studio.userSample);
+        return true;
+      });
+      for (let i = 0; i < activeStems.length; i++) {
+        const sm = activeStems[i];
+        els.expZipBtn.textContent = `ZIP: ${sm.short} (${i + 1}/${activeStems.length})...`;
+        const sr = await studio.renderExportAudio({ layout: "2.0", soloStemId: sm.id });
+        files[`stems/${String(i + 1).padStart(2, "0")}-${sm.id}-48k-${bitDepth}bit.wav`] = encodeWaveExtensible(sr.channels, sr.sampleRate, { bitDepth, layout: "2.0" });
+      }
+      files[`${base}.mid`] = currentSong.midiBytes;
+      files[`${base}-project.json`] = new TextEncoder().encode(exportSongJson(currentSong));
+      const coverBytes = await canvasToJpegBytes(els.expCoverCanvas, 0.88);
+      if (coverBytes) files["cover-art.jpg"] = coverBytes;
+
+      els.expZipBtn.textContent = "กำลังแพ็ค .ZIP...";
+      const zipBytes = createStemsZip(files);
+      showStats(`[ZIP ALL STEMS: ${Object.keys(files).length} ไฟล์] `, masterRes, ` · ${(zipBytes.length / 1048576).toFixed(1)} MB`);
+      downloadBlob(new Blob([zipBytes], { type: "application/zip" }), `${base}-all-stems-pack.zip`);
+    } finally {
+      els.expZipBtn.disabled = false;
+      els.expZipBtn.textContent = orig;
+    }
+  });
+
+  // Audio-Reactive Visualizer Video Export (.WebM)
+  els.expVidBtn.addEventListener("click", async () => {
+    if (!currentSong || !studio.workerReady) return;
+    const orig = els.expVidBtn.textContent;
+    els.expVidBtn.disabled = true;
+    try {
+      const aspect = els.expVidAspect.value;
+      const durVal = els.expVidDur.value;
+      const chSec = currentSong.meta.sections.find((s) => (s.id || "").includes("chorus")) || currentSong.meta.sections[0];
+      const startSec = durVal === "full" ? 0 : (chSec?.startSec || 0);
+      const durationSec = durVal === "full" ? currentSong.meta.durationSec : Number(durVal) || 15;
+      const res = await exportVisualizerVideo({
+        studio,
+        song: currentSong,
+        coverCanvas: els.expCoverCanvas,
+        metadata: getReleaseMetadata(),
+        aspect,
+        startSec,
+        durationSec,
+        onProgress: ({ pct }) => { els.expVidBtn.textContent = `🎬 กำลังอัดวิดีโอ ${pct}%...`; },
+      });
+      els.expStatsBox.classList.remove("hidden");
+      els.expStatsBox.textContent = `[VIDEO ${aspect} .WebM] ${res.durationSec.toFixed(1)}s · ${(res.blob.size / 1048576).toFixed(2)} MB · ${res.mimeType}`;
+      downloadBlob(res.blob, `${currentSong.meta.genreId}-visualizer-${aspect.replace(":", "x")}.webm`);
+    } catch (err) {
+      els.expStatsBox.classList.remove("hidden");
+      els.expStatsBox.textContent = `Video export error: ${err.message}`;
+    } finally {
+      els.expVidBtn.disabled = false;
+      els.expVidBtn.textContent = orig;
+    }
+  });
+
   els.expMidBtn.addEventListener("click", () => {
     if (!currentSong) return;
     downloadBlob(new Blob([currentSong.midiBytes], { type: "audio/midi" }), `${currentSong.meta.genreId}.mid`);
@@ -684,9 +1248,23 @@ async function boot() {
     downloadBlob(new Blob([exportSongJson(currentSong)], { type: "application/json" }), `${currentSong.meta.genreId}-project.json`);
   });
 
-  // Global keyboard shortcuts (Space = Play/Pause, Pads Q-F / 1-8 / Z-M)
-  window.addEventListener("keydown", (e) => {
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+  // Global Keyboard Shortcuts (Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y, Space, Escape, Live Pads)
+  window.addEventListener("keydown", async (e) => {
+    const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+    if ((e.ctrlKey || e.metaKey) && !inInput) {
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        await runUndo();
+        return;
+      }
+      if ((k === "z" && e.shiftKey) || k === "y") {
+        e.preventDefault();
+        await runRedo();
+        return;
+      }
+    }
+    if (inInput) return;
     if (e.code === "Space" && studio.workerReady) {
       e.preventDefault();
       if (studio.playing) studio.pause();
@@ -703,13 +1281,24 @@ async function boot() {
   // Debug / Automated QA Hook
   window.__pro2026 = {
     studio,
+    history,
+    undo: runUndo,
+    redo: runRedo,
     getSong: () => currentSong,
     generateAndLoad,
+    reloadWithOverrides,
     setDockTab: switchDockTab,
     setSideTab: switchSideTab,
     selectStem: handleSelectStem,
-    openExport: () => els.exportModal.classList.remove("hidden"),
+    toggleArranger: (v) => timelineView?.toggleArranger(v),
+    toggleAutomation: (v) => timelineView?.toggleAutomation(v),
+    openExport: () => { refreshCoverPreview(); els.exportModal.classList.remove("hidden"); },
     closeExport: () => els.exportModal.classList.add("hidden"),
+    encodeMp3WithId3,
+    encodeFlacLossless,
+    createStemsZip,
+    canvasToJpegBytes,
+    exportVisualizerVideo,
   };
 
   await generateAndLoad();
@@ -725,7 +1314,7 @@ async function boot() {
     renderInspector();
     setTransportEnabled(true);
     els.statusPill.className = "pill ok";
-    els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 3 SF3 Stems";
+    els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
     setTimeout(() => els.loadBanner.classList.add("hidden"), 500);
     loopUi();
   } catch (err) {

@@ -4,6 +4,7 @@
 // 3. Pattern & Piano Roll Editor (16-step Drum Sequencer + Lead/Bass Piano Roll + Remix Stem)
 // 4. Live Pads & Smart Chords (Q-F Drum Pads + 1-8 Diatonic Smart Chords + Z-M Live Keys)
 
+import { MASTERING_PRESET_LIST } from "../audio/fx-rack.js";
 import { STEMS_META } from "../audio/spatial-studio.js";
 import { NOTE_NAMES, SCALES } from "../composer/theory.js";
 
@@ -57,6 +58,13 @@ export function createDockViews({
   onMixerSync,
   onRemixStem,
   onSongDataMutated,
+  onLiveDrumHit,
+  onLiveNoteHit,
+  onMasterPresetChange,
+  onReferenceStateChange,
+  onMidiSelect,
+  onRecToggle,
+  getLiveRecConfig,
 }) {
   const freqData = new Uint8Array(128);
   let stripRefs = new Map();
@@ -80,6 +88,12 @@ export function createDockViews({
   let editTrackBtns = [];
 
   let smartChordsEl = null;
+  let refAbBtn = null;
+  let refInfoEl = null;
+  let masterPresetSel = null;
+  let midiDevSel = null;
+  let midiBadgeEl = null;
+  let padRecBtn = null;
 
   /* ================= 1. MIXER CONSOLE ================= */
   function buildMixer() {
@@ -220,17 +234,85 @@ export function createDockViews({
     mst.append(mHdr, mZone, mDb, mFoot);
     stripsRow.appendChild(mst);
 
-    // Spectrum panel right side
+    // Spectrum + Group Buses + Mastering Preset + Reference Track A/B Panel
     const specBox = document.createElement("div");
     specBox.className = "mx-spec-box";
-    const specLbl = document.createElement("div");
-    specLbl.className = "dock-sub-lbl";
-    specLbl.textContent = "Live Master Spectrum (20 Hz – 20 kHz)";
+
+    const busRow = document.createElement("div");
+    busRow.className = "mx-bus-row";
+    const mkBusSl = (lbl, key, min, max, def, fmt) => {
+      const w = document.createElement("label");
+      w.className = "mx-bus-sl";
+      w.innerHTML = `<span>${lbl} <em>${fmt(def)}</em></span>`;
+      const inp = document.createElement("input");
+      inp.type = "range"; inp.min = String(min); inp.max = String(max); inp.step = "0.02"; inp.value = String(def);
+      inp.addEventListener("input", () => {
+        const v = Number(inp.value);
+        w.querySelector("em").textContent = fmt(v);
+        studio.updateBus(key, v);
+      });
+      w.appendChild(inp);
+      return w;
+    };
+    busRow.append(
+      mkBusSl("Drum Bus", "drums", 0, 1.5, studio.settings.buses.drums, (v) => `${Math.round(v * 100)}%`),
+      mkBusSl("Parallel NY Comp", "parallelDrumComp", 0, 1, studio.settings.buses.parallelDrumComp, (v) => `${Math.round(v * 100)}%`),
+      mkBusSl("Music Bus", "music", 0, 1.5, studio.settings.buses.music, (v) => `${Math.round(v * 100)}%`),
+      mkBusSl("Vocal Bus", "vocal", 0, 1.5, studio.settings.buses.vocal, (v) => `${Math.round(v * 100)}%`),
+    );
+
+    const masterRow = document.createElement("div");
+    masterRow.className = "mx-master-row";
+    masterPresetSel = document.createElement("select");
+    masterPresetSel.className = "ed-select tiny";
+    masterPresetSel.title = "Mastering Loudness Target Preset";
+    for (const mp of MASTERING_PRESET_LIST) {
+      const o = document.createElement("option");
+      o.value = mp.id;
+      o.textContent = `Target: ${mp.label}`;
+      if (studio.settings.masterPreset === mp.id) o.selected = true;
+      masterPresetSel.appendChild(o);
+    }
+    masterPresetSel.addEventListener("change", () => {
+      studio.updateSetting("masterPreset", masterPresetSel.value);
+      onMasterPresetChange?.(masterPresetSel.value);
+    });
+
+    const refFileInp = document.createElement("input");
+    refFileInp.type = "file";
+    refFileInp.accept = "audio/*,.wav,.mp3,.ogg,.flac";
+    refFileInp.className = "hidden";
+    refFileInp.addEventListener("change", async () => {
+      const f = refFileInp.files?.[0];
+      if (!f) return;
+      const r = await studio.loadReferenceTrack(f);
+      if (refInfoEl) refInfoEl.textContent = `Ref: ${r.name.slice(0, 16)} (${r.lufs} LUFS · ${r.gainMatchDb >= 0 ? "+" : ""}${r.gainMatchDb}dB)`;
+      if (refAbBtn) refAbBtn.disabled = false;
+      onReferenceStateChange?.();
+    });
+
+    const refLoadBtn = document.createElement("button");
+    refLoadBtn.type = "button"; refLoadBtn.className = "btn ghost tiny"; refLoadBtn.textContent = "⬆ Reference Track";
+    refLoadBtn.addEventListener("click", () => refFileInp.click());
+
+    refAbBtn = document.createElement("button");
+    refAbBtn.type = "button"; refAbBtn.className = "btn ghost tiny"; refAbBtn.textContent = "A/B: MIX"; refAbBtn.disabled = true;
+    refAbBtn.addEventListener("click", () => {
+      const on = studio.toggleReferenceAB();
+      refAbBtn.textContent = on ? "A/B: REF (B)" : "A/B: MIX (A)";
+      refAbBtn.classList.toggle("active-warn", on);
+      onReferenceStateChange?.();
+    });
+    masterRow.append(masterPresetSel, refFileInp, refLoadBtn, refAbBtn);
+
+    refInfoEl = document.createElement("div");
+    refInfoEl.className = "dock-sub-lbl";
+    refInfoEl.textContent = "Live Master Spectrum (20 Hz – 20 kHz)";
     spectrumCanvas = document.createElement("canvas");
     spectrumCanvas.width = 420;
-    spectrumCanvas.height = 148;
+    spectrumCanvas.height = 104;
     spectrumCanvas.className = "mx-spectrum";
-    specBox.append(specLbl, spectrumCanvas);
+    specBox.append(busRow, masterRow, refInfoEl, spectrumCanvas);
 
     wrap.append(stripsRow, specBox);
     mixerEl.appendChild(wrap);
@@ -709,6 +791,53 @@ export function createDockViews({
   /* ================= 4. LIVE PADS & SMART CHORDS ================= */
   function buildPads() {
     padsEl.innerHTML = "";
+    const outer = document.createElement("div");
+    outer.className = "pad-outer";
+
+    // Hardware Web MIDI + Live Quantized Recording Bar
+    const midiBar = document.createElement("div");
+    midiBar.className = "midi-bar";
+
+    midiBadgeEl = document.createElement("span");
+    midiBadgeEl.className = "pill";
+    midiBadgeEl.textContent = "🎹 Web MIDI: Ready";
+
+    midiDevSel = document.createElement("select");
+    midiDevSel.className = "ed-select tiny";
+    midiDevSel.innerHTML = `<option value="all">All MIDI Inputs</option>`;
+    midiDevSel.addEventListener("change", () => onMidiSelect?.(midiDevSel.value));
+
+    padRecBtn = document.createElement("button");
+    padRecBtn.type = "button";
+    padRecBtn.className = "btn ghost tiny";
+    padRecBtn.textContent = "● Record Live MIDI/Pads";
+    padRecBtn.addEventListener("click", () => onRecToggle?.());
+
+    const cfg = getLiveRecConfig?.() || { quantize: 0.85, gridDiv: 4 };
+    const qLbl = document.createElement("label");
+    qLbl.className = "arr-slider";
+    qLbl.innerHTML = `<span class="tiny-lbl">Quantize <em>${Math.round(cfg.quantize * 100)}%</em></span>`;
+    const qIn = document.createElement("input");
+    qIn.type = "range"; qIn.min = "50"; qIn.max = "100"; qIn.step = "5"; qIn.value = String(Math.round(cfg.quantize * 100));
+    qIn.addEventListener("input", () => {
+      qLbl.querySelector("em").textContent = `${qIn.value}%`;
+      if (getLiveRecConfig) getLiveRecConfig().quantize = Number(qIn.value) / 100;
+    });
+    qLbl.appendChild(qIn);
+
+    const gSel = document.createElement("select");
+    gSel.className = "ed-select tiny";
+    for (const [v, t] of [[2, "Grid 1/8"], [4, "Grid 1/16"], [6, "Grid 1/16T"]]) {
+      const o = document.createElement("option"); o.value = String(v); o.textContent = t;
+      if (cfg.gridDiv === v) o.selected = true;
+      gSel.appendChild(o);
+    }
+    gSel.addEventListener("change", () => {
+      if (getLiveRecConfig) getLiveRecConfig().gridDiv = Number(gSel.value);
+    });
+
+    midiBar.append(midiBadgeEl, midiDevSel, padRecBtn, qLbl, gSel);
+
     const wrap = document.createElement("div");
     wrap.className = "pad-layout";
 
@@ -729,6 +858,7 @@ export function createDockViews({
       b.addEventListener("pointerdown", () => {
         b.classList.add("hit");
         studio.triggerLiveDrum(p.type, 0.9);
+        onLiveDrumHit?.(p.type, 0.9);
         setTimeout(() => b.classList.remove("hit"), 120);
       });
       dGrid.appendChild(b);
@@ -759,8 +889,10 @@ export function createDockViews({
       b.innerHTML = `<strong>${k.label}</strong><span>${k.key}</span>`;
       b.addEventListener("pointerdown", () => {
         const root = getSong()?.meta.keyRoot ?? 0;
+        const midi = 60 + root + k.off;
         b.classList.add("hit");
-        studio.triggerLiveNote(60 + root + k.off, 0.5, 0.78);
+        studio.triggerLiveNote(midi, 0.5, 0.78);
+        onLiveNoteHit?.(midi, 0.78);
         setTimeout(() => b.classList.remove("hit"), 160);
       });
       kGrid.appendChild(b);
@@ -768,7 +900,8 @@ export function createDockViews({
     keySec.append(kLbl, kGrid);
 
     wrap.append(drumSec, chordSec, keySec);
-    padsEl.appendChild(wrap);
+    outer.append(midiBar, wrap);
+    padsEl.appendChild(outer);
   }
 
   function renderSmartChords() {
@@ -961,5 +1094,35 @@ export function createDockViews({
     syncSpatialControls,
     updateMeters,
     triggerKeyboardShortcut,
+    syncMidiState({ supported, connected, devices = [] }) {
+      if (midiBadgeEl) {
+        midiBadgeEl.className = `pill${connected ? " ok" : ""}`;
+        midiBadgeEl.textContent = !supported ? "🎹 Web MIDI: ไม่รองรับ" : connected ? `🎹 MIDI Connected (${devices.length})` : "🎹 Web MIDI: No Device";
+      }
+      if (midiDevSel) {
+        midiDevSel.innerHTML = `<option value="all">All MIDI Inputs (${devices.length})</option>` +
+          devices.map((d) => `<option value="${d.id}">${d.name}</option>`).join("");
+      }
+    },
+    syncLiveRecState(armed) {
+      if (padRecBtn) {
+        padRecBtn.textContent = armed ? "■ Stop Live Rec" : "● Record Live MIDI/Pads";
+        padRecBtn.className = `btn ${armed ? "danger" : "ghost"} tiny`;
+      }
+    },
+    syncMasterPreset(id) {
+      if (masterPresetSel) masterPresetSel.value = id;
+    },
+    syncRefAbState() {
+      if (refAbBtn) {
+        const on = Boolean(studio.settings.referenceABActive && studio.refTrack);
+        refAbBtn.disabled = !studio.refTrack;
+        refAbBtn.textContent = on ? "A/B: REF (B)" : "A/B: MIX (A)";
+        refAbBtn.classList.toggle("active-warn", on);
+      }
+    },
+    refreshEditor() {
+      renderEditorContent();
+    },
   };
 }

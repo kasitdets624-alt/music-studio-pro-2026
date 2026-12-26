@@ -160,8 +160,8 @@ export class TrackBuilder {
 }
 
 /** รวมทุกแทร็กเป็นไฟล์ SMF Format 1 */
-export function buildMidiFile({ bpm, tempoEvents = [], markers = [], trackBuilders = [], songEndTick }) {
-  const metaEvents = [evTrackName("Studio Arrangement"), evTimeSig(0, 4, 2), evTempo(0, bpm)];
+export function buildMidiFile({ bpm, timeSig = { num: 4, denPow2: 2 }, tempoEvents = [], markers = [], trackBuilders = [], songEndTick }) {
+  const metaEvents = [evTrackName("Studio Arrangement"), evTimeSig(0, timeSig.num ?? 4, timeSig.denPow2 ?? 2), evTempo(0, bpm)];
   for (const t of tempoEvents) metaEvents.push(evTempo(t.tick, t.bpm));
   for (const m of markers) metaEvents.push(evMarker(m.tick, m.label));
 

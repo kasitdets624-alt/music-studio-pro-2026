@@ -5,18 +5,13 @@
 - **Live Site (GitHub Pages):** https://kasitdets624-alt.github.io/music-studio-pro-2026/
 - **Repository:** https://github.com/kasitdets624-alt/music-studio-pro-2026
 
-## ฟีเจอร์หลัก
-- **8 แนวเพลงร่วมสมัย 2026:** Modern R&B, Modern T-Pop, Afrobeats Pop, UK Garage / 2-Step, Future Synthpop, Dark Melodic Trap, Spatial Lo-Fi, Cinematic Atmos
-- **โครงสร้าง 48 ห้อง 8 ท่อน:** `Intro → Verse 1 → Pre-Chorus → Chorus 1 → Verse 2 → Bridge → Final Chorus → Outro` พร้อมวลีทำนอง 4 ห้องแบบ Call-and-Response (`A - A' - B - C`)
-- **Hybrid 48 kHz Audio Engine:** 3 สเต็มจริง (`Keys`, `Guitar`, `Strings/Choir` เรนเดอร์ผ่าน Web Worker + Browser Cache Storage) ผสาน Modern DSP (TR-808 6-Partial Hi-Hats, Dual-Detuned Analog Reese & Sub-808, Juno/Supersaw Pads, 3-Formant Vocal Lead พร้อม Natural Vibrato)
-- **Zero-Glitch Live Mixing:** ปรับ Gain / Mute / Solo / 3-Band EQ / Reverb Send / ตำแหน่ง 3D X-Y-Z / Width สดได้ระหว่างเล่นโดยไม่สะดุด
-- **DAW UX/UI (Studio Obsidian Dark):**
-  - Multitrack Timeline พร้อม Section Ruler (คลิกข้าม / ดับเบิลคลิกลูปท่อน), Chord Strip และคลื่นเสียงจริง SF3
-  - Mixer Console แนวตั้ง + Dual L/R Master VU + Live FFT Spectrum
-  - 3D Atmos Spatial Stage แบบลากวางลูกบอลเสียงสด (Drag-and-Drop HRTF Radar) + Phase Correlation
-  - 16-Step Drum Pattern & Piano Roll Editor + สุ่มลายใหม่รายแทร็ก
-  - Live Drum Pads (`Q–F`), Smart Diatonic Chords (`1–8`), และ Live Synth Keys (`Z–M`)
-- **High-Res Export Studio:** ส่งออก `WAVE_FORMAT_EXTENSIBLE` 48 kHz (`16/24/32-bit`) แบบ `2.0 M/S`, `3D Binaural`, `5.1 (6ch)`, `7.1 (8ch)`, แทร็กเดี่ยว (Solo Stem WAV), `.MID`, และ `.JSON`
+## ฟีเจอร์หลัก (Complete Pro Web DAW Edition)
+- **8 แนวเพลงร่วมสมัย 2026 + เครื่องดนตรีไทย/โลก:** Modern R&B, Modern T-Pop, Afrobeats Pop, UK Garage / 2-Step, Future Synthpop, Dark Melodic Trap, Spatial Lo-Fi, Cinematic Atmos พร้อม SF3 4 สเต็มจริง (`Keys`, `Guitar`, `Strings/Choir`, `Acoustic Drum Kit`) และเสียงเครื่องดนตรีไทย (ระนาดเอก, ฆ้องวง, โปงลาง, พิณอีสาน, จะเข้/ขิม, ซอด้วง, ขลุ่ยเพียงออ)
+- **1. Vocals & Mic Recording:** อัดไมโครโฟนลงไทม์ไลน์ (Monitoring, Count-in, Metronome, Take Lanes / Comping, และ Demo Vocal Take), Vocal FX Chain (TD-PSOLA Auto-Tune ล็อกคีย์เพลง, De-Esser, Vocal Compressor, Stereo Doubler & Diatonic Harmony, Reverb Throw), และ **Hum-to-Melody** (แปลงเสียงฮัมเป็น MIDI + แนะนำคอร์ดอัตโนมัติ)
+- **2. Sound Realism & Humanization:** กลองจริง SF3 Acoustic Kit Blend + Round-Robin / Velocity-Layered DSP, Electric Guitar Amp & Cabinet IR (Twin / Crunch / Jazz / High-Gain), Micro-Timing Groove Humanization (`Tight`, `Push`, `Laid-Back`, `Dilla`), และนำเข้าไฟล์เสียง `.WAV` / `.MP3` ลงไทม์ไลน์ (Drag & Drop + ตรวจจับ BPM และซิงก์ BPM/Key อัตโนมัติ)
+- **3. Arrangement & Automation:** Timeline Automation Lanes (`Filter Cutoff`, `Reverb Throw`, `Volume`, `Pan`, `Tape Stop / Beat Repeat / Glitch`), Full Arranger (จัดเรียง/เพิ่ม/ทำซ้ำ/ลบท่อนเพลง, Drop Silence ก่อนเข้าฮุก, Key Modulation ท่อนฮุกสุดท้าย `+1/+2`, Time Signatures `4/4`, `3/4`, `6/8`, Tempo Ramp/Ritardando), และ Full Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)
+- **4. Pro Mixing & Mastering:** Visual 5-Band Parametric EQ พร้อม Live Spectrum Overlay, Modular Per-Track FX Rack แบบจัดลำดับได้ + Bypass A/B (Compressor + GR Meter, Tape/Tube Saturation, Chorus/Flanger/Phaser, BPM Ping-Pong Delay, Lo-Fi/Bitcrusher), Group Buses + Parallel NY Drum Compression, Mastering Target Presets (`Spotify -14 LUFS`, `Apple -16 LUFS`, `Club -8 LUFS`, `Atmos -18 LUFS`), และ Reference Track A/B Comparison
+- **5. Hardware, Live Recording & Release Export:** Web MIDI API + Live Quantized Recording (50–100%), Export `.WAV` (`16/24/32-bit` 2.0/Binaural/5.1/7.1), `.MP3` (320 kbps + ID3v2.3 + ปกเพลง), `.FLAC` (Lossless 16/24-bit + Metadata + ปกเพลง), **1-Click ZIP All Stems**, Cover Art Studio, และ Audio-Reactive Visualizer Video (`.WebM` 16:9 / 1:1 / 9:16)
 
 ## การใช้งานในเครื่อง
 ```powershell

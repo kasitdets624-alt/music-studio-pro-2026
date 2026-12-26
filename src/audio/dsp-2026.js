@@ -137,7 +137,12 @@ function getDrumBuffers(ctx) {
 function scheduleSingleDrum(ctx, dest, bufs, type, t, v, panVal, seedOffset = 0, drumStyle = "rnb2026", stopList = null) {
   const hitGain = ctx.createGain();
   const panner = ctx.createStereoPanner();
-  panner.pan.setValueAtTime(panVal || 0, t);
+  // Round-robin micro-variation (4-layer cycle: subtle pitch/filter/pan drift so hits never sound robotic)
+  const rrIdx = Math.abs(Math.floor(seedOffset)) % 4;
+  const rrPitch = [1.0, 1.014, 0.988, 1.007][rrIdx];
+  const rrBright = [1.0, 1.08, 0.93, 1.04][rrIdx];
+  const rrPan = ((rrIdx - 1.5) * 0.025) * (type === "kick" ? 0 : 1);
+  panner.pan.setValueAtTime(Math.max(-1, Math.min(1, (panVal || 0) + rrPan)), t);
   hitGain.connect(panner);
   panner.connect(dest);
 
@@ -149,8 +154,8 @@ function scheduleSingleDrum(ctx, dest, bufs, type, t, v, panVal, seedOffset = 0,
     const isTrap = drumStyle === "trap2026";
     const isElectro = drumStyle === "electro2026";
     const isLofi = drumStyle === "lofi2026";
-    const startHz = isElectro ? 175 : isTrap ? 165 : isLofi ? 128 : 155;
-    const endHz = isTrap ? 42 : isLofi ? 48 : 45;
+    const startHz = (isElectro ? 175 : isTrap ? 165 : isLofi ? 128 : 155) * (0.95 + v * 0.1) * rrPitch;
+    const endHz = (isTrap ? 42 : isLofi ? 48 : 45) * (0.99 + (rrPitch - 1) * 0.25);
     const decayS = isLofi ? 0.26 : isTrap ? 0.34 : 0.29;
 
     const osc = ctx.createOscillator();
@@ -174,10 +179,10 @@ function scheduleSingleDrum(ctx, dest, bufs, type, t, v, panVal, seedOffset = 0,
     clickSrc.buffer = bufs.white;
     const hp = ctx.createBiquadFilter();
     hp.type = "bandpass";
-    hp.frequency.setValueAtTime(isLofi ? 1600 : 2750, t);
+    hp.frequency.setValueAtTime((isLofi ? 1600 : 2750) * (0.85 + v * 0.3) * rrBright, t);
     hp.Q.value = 1.25;
     const cEnv = ctx.createGain();
-    cEnv.gain.setValueAtTime(v * (isLofi ? 0.22 : 0.36), t);
+    cEnv.gain.setValueAtTime(v * v * (isLofi ? 0.24 : 0.40), t);
     cEnv.gain.exponentialRampToValueAtTime(0.0001, t + 0.014);
     clickSrc.connect(hp);
     hp.connect(cEnv);
@@ -190,8 +195,8 @@ function scheduleSingleDrum(ctx, dest, bufs, type, t, v, panVal, seedOffset = 0,
   } else if (type === "snare") {
     const body = ctx.createOscillator();
     body.type = "triangle";
-    body.frequency.setValueAtTime(220, t);
-    body.frequency.exponentialRampToValueAtTime(142, t + 0.07);
+    body.frequency.setValueAtTime(220 * rrPitch, t);
+    body.frequency.exponentialRampToValueAtTime(142 * rrPitch, t + 0.07);
     const bEnv = ctx.createGain();
     bEnv.gain.setValueAtTime(v * 0.48, t);
     bEnv.gain.exponentialRampToValueAtTime(0.0001, t + 0.135);
@@ -202,18 +207,18 @@ function scheduleSingleDrum(ctx, dest, bufs, type, t, v, panVal, seedOffset = 0,
     nz.buffer = bufs.white;
     const bp = ctx.createBiquadFilter();
     bp.type = "highpass";
-    bp.frequency.setValueAtTime(1350, t);
+    bp.frequency.setValueAtTime((1150 + v * 450) * rrBright, t);
     const nEnv = ctx.createGain();
     nEnv.gain.setValueAtTime(0.0001, t);
-    nEnv.gain.linearRampToValueAtTime(v * 0.56, t + 0.002);
-    nEnv.gain.exponentialRampToValueAtTime(0.0001, t + 0.175);
+    nEnv.gain.linearRampToValueAtTime(v * (0.48 + v * 0.14), t + 0.002);
+    nEnv.gain.exponentialRampToValueAtTime(0.0001, t + 0.15 + v * 0.05);
     nz.connect(bp);
     bp.connect(nEnv);
     nEnv.connect(hitGain);
 
     body.start(t);
     body.stop(t + 0.15);
-    nz.start(t, (seedOffset * 0.19) % 0.9, 0.2);
+    nz.start(t, (seedOffset * 0.19) % 0.9, 0.22);
     push(body, nz);
   } else if (type === "clap") {
     const nz = ctx.createBufferSource();
@@ -851,5 +856,93 @@ export function triggerLiveChord(ctx, dest, midis = [], dur = 0.95, vel = 0.55) 
     g.connect(lpf);
     osc.start(t);
     osc.stop(t + dur + 0.14);
+  }
+}
+
+/** ---------- Performance FX Automation (Tape Stop / Beat Repeat / Glitch) ---------- */
+export function schedulePerformanceFx(ctx, musicFilter, musicGateGain, fxDest, fxEvents, bpm, startOffset, playBaseTime, stopList) {
+  if (!Array.isArray(fxEvents) || !fxEvents.length) return;
+  const spBeat = 60 / Math.max(50, bpm || 120);
+  const bufs = getDrumBuffers(ctx);
+
+  for (const ev of fxEvents) {
+    if (ev.time + (ev.dur || spBeat) < startOffset) continue;
+    const t0 = playBaseTime + Math.max(0, ev.time - startOffset);
+    const dur = Math.max(0.15, ev.dur || spBeat);
+    const tEnd = t0 + dur;
+
+    if (ev.type === "tapeStop") {
+      // Dramatic vinyl/tape slowdown sweep + power-down pitch brake + crisp return
+      if (musicFilter) {
+        musicFilter.frequency.setValueAtTime(18000, t0);
+        musicFilter.frequency.exponentialRampToValueAtTime(140, tEnd - 0.03);
+        musicFilter.frequency.setValueAtTime(18000, tEnd + 0.01);
+      }
+      if (musicGateGain) {
+        musicGateGain.gain.setValueAtTime(1.0, t0);
+        musicGateGain.gain.linearRampToValueAtTime(0.08, tEnd - 0.02);
+        musicGateGain.gain.linearRampToValueAtTime(1.0, tEnd + 0.02);
+      }
+      if (fxDest) {
+        const osc = ctx.createOscillator();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(320, t0);
+        osc.frequency.exponentialRampToValueAtTime(28, tEnd - 0.02);
+        const lp = ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.setValueAtTime(1600, t0);
+        lp.frequency.exponentialRampToValueAtTime(120, tEnd);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t0);
+        g.gain.linearRampToValueAtTime(0.24, t0 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, tEnd);
+        osc.connect(lp); lp.connect(g); g.connect(fxDest);
+        osc.start(t0); osc.stop(tEnd + 0.02);
+        stopList.push(osc);
+      }
+    } else if (ev.type === "beatRepeat") {
+      // Rhythmic 1/16th Beat Repeat stutter gate + resonant bandpass sweep
+      const step = spBeat / 4;
+      const count = Math.max(2, Math.floor(dur / step));
+      if (musicGateGain) {
+        for (let i = 0; i < count; i++) {
+          const st = t0 + i * step;
+          musicGateGain.gain.setValueAtTime(1.0, st);
+          musicGateGain.gain.setValueAtTime(0.12, st + step * 0.52);
+        }
+        musicGateGain.gain.setValueAtTime(1.0, tEnd + 0.01);
+      }
+      if (musicFilter) {
+        musicFilter.frequency.setValueAtTime(2400, t0);
+        musicFilter.frequency.exponentialRampToValueAtTime(8500, tEnd);
+        musicFilter.frequency.setValueAtTime(18000, tEnd + 0.01);
+      }
+    } else if (ev.type === "glitch") {
+      // Digital micro-stutter chop + metallic FM burst
+      const slice = spBeat / 8;
+      const count = Math.max(4, Math.floor(dur / slice));
+      if (musicGateGain) {
+        for (let i = 0; i < count; i++) {
+          const st = t0 + i * slice;
+          musicGateGain.gain.setValueAtTime(i % 2 === 0 ? 1.0 : 0.05, st);
+        }
+        musicGateGain.gain.setValueAtTime(1.0, tEnd + 0.01);
+      }
+      if (fxDest) {
+        const nz = ctx.createBufferSource();
+        nz.buffer = bufs.hat808;
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.setValueAtTime(1800, t0);
+        bp.frequency.linearRampToValueAtTime(6400, tEnd);
+        bp.Q.value = 4.5;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.18, t0);
+        g.gain.exponentialRampToValueAtTime(0.001, tEnd);
+        nz.connect(bp); bp.connect(g); g.connect(fxDest);
+        nz.start(t0, 0, Math.min(0.62, dur));
+        stopList.push(nz);
+      }
+    }
   }
 }
