@@ -76,6 +76,7 @@ const els = {
   tbVuL: $("tb-vu-l"),
   tbVuR: $("tb-vu-r"),
   refAbTopBtn: $("ref-ab-top-btn"),
+  testSoundBtn: $("test-sound-btn"),
   layoutQuickBtn: $("layout-quick-btn"),
   exportOpenBtn: $("export-open-btn"),
   loadBanner: $("load-banner"),
@@ -307,12 +308,12 @@ function updateBitrateUI() {
   els.expSpecSummary.textContent = `48 kHz · ${bd}-bit · ${chCount} ch · ${kbps.toLocaleString()} kbps · ${mp.label}`;
 }
 
-function setTransportEnabled(enabled) {
+function setTransportEnabled(enabled, { allowExport = studio.workerReady } = {}) {
   els.rwBtn.disabled = !enabled;
   els.playBtn.disabled = !enabled;
   els.recBtn.disabled = !enabled;
   els.stopBtn.disabled = !enabled;
-  els.exportOpenBtn.disabled = !enabled;
+  els.exportOpenBtn.disabled = !Boolean(enabled && allowExport);
 }
 
 function renderKeyOptions() {
@@ -430,14 +431,15 @@ function renderLibrary() {
     loadBtn.type = "button";
     loadBtn.className = "btn ghost small";
     loadBtn.textContent = "เปิดฟัง";
-    loadBtn.addEventListener("click", () => {
+    loadBtn.addEventListener("click", async () => {
       selectedGenreId = item.genreId;
       els.promptInput.value = item.prompt || "";
       els.bpmInput.value = String(item.bpm);
       els.keySelect.value = String(item.keyRoot);
       els.seedInput.value = String(item.seed);
       renderGenreCards();
-      generateAndLoad();
+      await generateAndLoad();
+      await studio.play(0);
     });
     acts.appendChild(loadBtn);
     if (!item.isSession) {
@@ -632,13 +634,19 @@ async function applyLoadedSong(song, { preserveOverrides = false, skipHistory = 
   refreshCoverPreview();
 
   if (studio.workerReady) {
-    setTransportEnabled(false);
+    setTransportEnabled(false, { allowExport: false });
+    try {
+      await studio.loadSong(song, (txt) => { els.stemStatus.textContent = txt; }, { preserveOverrides });
+      studio.reprocessVocalAutoTune();
+      studio._rebuildVocalTimelinePeaks();
+      studio._rebuildSampleTimelinePeaks();
+      timelineView?.redraw();
+    } finally {
+      setTransportEnabled(true, { allowExport: studio.workerReady });
+    }
+  } else {
     await studio.loadSong(song, (txt) => { els.stemStatus.textContent = txt; }, { preserveOverrides });
-    studio.reprocessVocalAutoTune();
-    studio._rebuildVocalTimelinePeaks();
-    studio._rebuildSampleTimelinePeaks();
-    timelineView?.redraw();
-    setTransportEnabled(true);
+    setTransportEnabled(true, { allowExport: false });
   }
 }
 
@@ -851,7 +859,10 @@ async function boot() {
     studio,
     getSelectedStem: () => selectedStemId,
     onSelectStem: handleSelectStem,
-    onSeek: (sec) => studio.seek(sec),
+    onSeek: (sec, opts) => {
+      studio.seek(sec);
+      if (opts?.play && !studio.playing) studio.play(sec);
+    },
     onSectionLoop: (sec) => {
       if (studio.loopRegion && studio.loopRegion.sectionId === sec.id) {
         studio.setLoopRegion(null);
@@ -861,6 +872,7 @@ async function boot() {
         els.dockLoopPill.textContent = `Loop: ${sec.shortLabel}`;
         els.dockLoopPill.classList.remove("hidden");
         studio.seek(sec.startSec);
+        if (!studio.playing) studio.play(sec.startSec);
       }
     },
     onArrangeChange: (patch, label) => reloadWithOverrides(patch, label),
@@ -977,12 +989,39 @@ async function runRedo() {
 }
 
   // Transport, Undo/Redo, Record, Metronome, Time Sig, Ref A/B
+  window.addEventListener("pointerdown", () => { studio.unlockAudio(); }, { passive: true });
   els.undoBtn.addEventListener("click", () => { runUndo(); });
   els.redoBtn.addEventListener("click", () => { runRedo(); });
   els.rwBtn.addEventListener("click", () => studio.seek(studio.loopRegion ? studio.loopRegion.startSec : 0));
   els.playBtn.addEventListener("click", async () => {
-    if (studio.playing) studio.pause();
-    else await studio.play();
+    if (studio.playing) {
+      studio.pause();
+    } else {
+      const ok = await studio.play();
+      if (!ok || studio.ctx?.state !== "running") {
+        els.statusPill.className = "pill err";
+        els.statusPill.textContent = "เสียงถูกบล็อก — กด 🔊 เทสเสียง หรือเช็กลำโพง";
+      } else if (studio.workerReady) {
+        els.statusPill.className = "pill ok";
+        els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
+      } else {
+        els.statusPill.className = "pill loading";
+        els.statusPill.textContent = "กำลังเล่นเสียง DSP สด · โหลด SF3 อยู่เบื้องหลัง...";
+      }
+    }
+  });
+  els.testSoundBtn?.addEventListener("click", async () => {
+    const orig = els.testSoundBtn.textContent;
+    const res = await studio.playTestTone();
+    els.stemStatus.textContent = res.ok
+      ? `🔊 เสียงออกปกติ (${res.sampleRate} Hz · ${res.state})`
+      : `⚠️ เบราว์เซอร์ยังบล็อกเสียง (${res.state}) — เช็กลำโพง/แท็บที่ปิดเสียง`;
+    els.testSoundBtn.textContent = res.ok ? "✓ มีเสียง" : "⚠️ ถูกบล็อก";
+    if (res.ok && studio.workerReady) {
+      els.statusPill.className = "pill ok";
+      els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
+    }
+    setTimeout(() => { els.testSoundBtn.textContent = orig; }, 1800);
   });
   els.recBtn.addEventListener("click", () => toggleLiveRec());
   els.stopBtn.addEventListener("click", () => {
@@ -1265,7 +1304,7 @@ async function runRedo() {
       }
     }
     if (inInput) return;
-    if (e.code === "Space" && studio.workerReady) {
+    if (e.code === "Space" && currentSong) {
       e.preventDefault();
       if (studio.playing) studio.pause();
       else studio.play();
@@ -1294,6 +1333,7 @@ async function runRedo() {
     toggleAutomation: (v) => timelineView?.toggleAutomation(v),
     openExport: () => { refreshCoverPreview(); els.exportModal.classList.remove("hidden"); },
     closeExport: () => els.exportModal.classList.add("hidden"),
+    playTestTone: () => studio.playTestTone(),
     encodeMp3WithId3,
     encodeFlacLossless,
     createStemsZip,
@@ -1302,6 +1342,11 @@ async function runRedo() {
   };
 
   await generateAndLoad();
+  studio.currentSong = currentSong;
+  setTransportEnabled(true, { allowExport: false });
+  els.statusPill.className = "pill loading";
+  els.statusPill.textContent = "กด ▶ เล่นได้เลย · กำลังโหลดเสียงจริง SF3...";
+  loopUi();
 
   try {
     await studio.init(({ pct, text }) => {
@@ -1312,11 +1357,10 @@ async function runRedo() {
     await studio.loadSong(currentSong, (txt) => { els.stemStatus.textContent = txt; });
     timelineView?.redraw();
     renderInspector();
-    setTransportEnabled(true);
+    setTransportEnabled(true, { allowExport: true });
     els.statusPill.className = "pill ok";
     els.statusPill.textContent = "พร้อมใช้งาน 48 kHz · 4 SF3 Stems · Pro DAW";
     setTimeout(() => els.loadBanner.classList.add("hidden"), 500);
-    loopUi();
   } catch (err) {
     console.error(err);
     els.statusPill.className = "pill err";

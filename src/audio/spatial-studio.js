@@ -342,6 +342,45 @@ export function buildSpatialGraph(ctx, song, stemsBuffers, opts = {}) {
   startAcousticStem(stemsBuffers.guitar, stems.guitar.rawIn, 120, 1.0);
   startAcousticStem(stemsBuffers.strings, stems.pads.rawIn, 145, 0.72);
 
+  // Instant DSP fallback electric-keys chord layer while SF3 stems are still downloading/rendering
+  if (!stemsBuffers?.keys && Array.isArray(song.pads) && song.pads.length) {
+    const fbBus = ctx.createGain();
+    fbBus.gain.value = 0.42;
+    const fbLp = ctx.createBiquadFilter();
+    fbLp.type = "lowpass";
+    fbLp.frequency.value = 2400;
+    fbLp.Q.value = 0.6;
+    fbBus.connect(fbLp);
+    fbLp.connect(stems.keys.rawIn);
+
+    for (const p of song.pads) {
+      const endT = (p.time || 0) + (p.dur || 0);
+      if (endT <= startOffset) continue;
+      const when = playBaseTime + Math.max(0, (p.time || 0) - startOffset);
+      const cutIn = Math.max(0, startOffset - (p.time || 0));
+      const dur = Math.max(0.12, (p.dur || 0.8) - cutIn);
+      const midis = (p.midis || []).slice(0, 4);
+      const perVoice = (p.vel ?? 0.6) * (0.28 / Math.max(1, midis.length));
+      for (let i = 0; i < midis.length; i++) {
+        const osc = ctx.createOscillator();
+        osc.type = i % 2 === 0 ? "triangle" : "sine";
+        osc.frequency.setValueAtTime(midiToFreq(midis[i]), when);
+        const vg = ctx.createGain();
+        const atk = Math.min(0.06, dur * 0.25);
+        const rel = Math.min(0.14, dur * 0.3);
+        vg.gain.setValueAtTime(0.0001, when);
+        vg.gain.linearRampToValueAtTime(perVoice, when + atk);
+        vg.gain.setValueAtTime(perVoice * 0.72, Math.max(when + atk, when + dur - rel));
+        vg.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+        osc.connect(vg);
+        vg.connect(fbBus);
+        osc.start(when);
+        osc.stop(when + dur + 0.03);
+        stopList.push(osc);
+      }
+    }
+  }
+
   // Hybrid Drum Realism: Blend Real SF3 Acoustic Drum Kit + Modern 2026 Round-Robin DSP
   const acBlend = Math.max(0, Math.min(1, acousticDrumBlend));
   if (stemsBuffers.drumsAcoustic && acBlend > 0.02) {
@@ -917,13 +956,64 @@ export class SpatialStudioController {
     };
   }
 
+  ensureLiveContext() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!this.ctx || this.ctx.state === "closed") {
+      // Use native hardware sample rate for live playback so Windows virtual drivers (e.g. FxSound / BT / 44.1 kHz) never stall.
+      // OfflineAudioContext exports still render at exact 48,000 Hz / 24-bit.
+      this.ctx = new AudioCtx({ latencyHint: "interactive" });
+      this.liveTriggerBus = this.ctx.createGain();
+      this.liveTriggerBus.gain.value = 0.85;
+      this.liveTriggerBus.connect(this.ctx.destination);
+    } else if (!this.liveTriggerBus) {
+      this.liveTriggerBus = this.ctx.createGain();
+      this.liveTriggerBus.gain.value = 0.85;
+      this.liveTriggerBus.connect(this.ctx.destination);
+    }
+    return this.ctx;
+  }
+
+  async unlockAudio() {
+    const ctx = this.ensureLiveContext();
+    if (ctx.state === "running") return true;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    } catch {
+      // Ignore resume error; state check below reports actual status
+    }
+    return ctx.state === "running";
+  }
+
+  async playTestTone() {
+    const ok = await this.unlockAudio();
+    if (!this.ctx || !this.liveTriggerBus) {
+      return { ok: false, state: "none", sampleRate: 0 };
+    }
+    const now = this.ctx.currentTime + 0.02;
+    const notes = [523.25, 659.25, 783.99]; // C5 - E5 - G5 warm chime
+    notes.forEach((hz, idx) => {
+      const t = now + idx * 0.09;
+      const osc = this.ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(hz, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.22, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+      osc.connect(g);
+      g.connect(this.liveTriggerBus);
+      osc.start(t);
+      osc.stop(t + 0.58);
+    });
+    return { ok, state: this.ctx.state, sampleRate: this.ctx.sampleRate };
+  }
+
   async init(onProgress = () => {}) {
     if (this.workerReady) return;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.ctx = new AudioCtx({ sampleRate: SR, latencyHint: "interactive" });
-    this.liveTriggerBus = this.ctx.createGain();
-    this.liveTriggerBus.gain.value = 0.82;
-    this.liveTriggerBus.connect(this.ctx.destination);
+    this.ensureLiveContext();
 
     return new Promise((resolve, reject) => {
       const workerUrl = new URL("./audio/stem-worker.js", import.meta.url);
@@ -946,24 +1036,35 @@ export class SpatialStudioController {
   }
 
   async ensureReadyCtx() {
-    if (this.ctx && this.ctx.state !== "running") {
-      await this.ctx.resume();
-    }
+    return this.unlockAudio();
   }
 
   async loadSong(song, onStatus = () => {}, { preserveOverrides = false } = {}) {
     const wasPlaying = this.playing;
-    const resumeAt = preserveOverrides ? this.getCurrentTime() : 0;
-    this.stop();
+    const resumeAt = this.playing ? this.getCurrentTime() : (preserveOverrides ? this.pauseOffset : 0);
+    const prevSong = this.currentSong;
     this.currentSong = song;
-    this.pauseOffset = resumeAt;
+
     if (!preserveOverrides) {
       this.settings.sidechainAmount = song.meta.sidechainDefault ?? 0.6;
       this.settings.stemOverrides = {};
       this.loopRegion = null;
     }
 
-    if (!this.workerReady) return;
+    if (!this.workerReady) {
+      // Allow Instant DSP playback to keep running smoothly while SF3 downloads!
+      if (!wasPlaying) this.pauseOffset = resumeAt;
+      else if (prevSong && prevSong !== song) await this.play(0);
+      return;
+    }
+
+    // Only interrupt playback if switching songs intentionally without preserveOverrides
+    const hotSwapOnSameSong = wasPlaying && (preserveOverrides || prevSong === song);
+    if (!hotSwapOnSameSong) {
+      this.stop();
+      this.pauseOffset = resumeAt;
+    }
+
     onStatus("กำลังเรนเดอร์ 4 สเต็มจริง (Keys / Guitar / Strings / Acoustic Kit) @ 48 kHz...");
     const jobId = ++this.jobSeq;
     const res = await new Promise((resolve, reject) => {
@@ -990,6 +1091,7 @@ export class SpatialStudioController {
       });
     });
 
+    this.ensureLiveContext();
     this.rawStems = {
       keysL: new Float32Array(res.keysL),
       keysR: new Float32Array(res.keysR),
@@ -1014,7 +1116,8 @@ export class SpatialStudioController {
       drumsAcoustic: makeBufferFromLR(this.ctx, this.rawStems.drmL, this.rawStems.drmR),
     };
     onStatus("พร้อมเล่น (48 kHz · 4 Real SF3 Stems + 3D Spatial + FX Rack)");
-    if (wasPlaying && preserveOverrides) await this.play(resumeAt);
+    if (this.playing) await this.play(this.getCurrentTime());
+    else if (wasPlaying && preserveOverrides) await this.play(resumeAt);
   }
 
   async hotReloadEvents() {
@@ -1023,8 +1126,9 @@ export class SpatialStudioController {
   }
 
   async play(atSeconds = null) {
-    if (!this.currentSong || !this.ctx) return;
-    await this.ensureReadyCtx();
+    this.ensureLiveContext();
+    const unlocked = await this.unlockAudio();
+    if (!this.currentSong || !this.ctx) return false;
     if (this.activeGraph) {
       this.activeGraph.stop();
       this.activeGraph = null;
@@ -1045,6 +1149,7 @@ export class SpatialStudioController {
     this.playStartedAtCtx = baseTime;
     this.pauseOffset = offset;
     this.playing = true;
+    return unlocked;
   }
 
   pause() {

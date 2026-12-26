@@ -707,7 +707,7 @@ export function createTimelineView({
       barNum.textContent = `${sec.startBar + 1}`;
       b.append(barNum, tag);
 
-      b.addEventListener("click", () => onSeek(sec.startSec));
+      b.addEventListener("click", () => onSeek(sec.startSec, { play: true }));
       b.addEventListener("dblclick", () => onSectionLoop(sec));
       rulerEl.appendChild(b);
     }

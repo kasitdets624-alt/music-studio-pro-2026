@@ -32,7 +32,7 @@ export const GROOVE_FEELS = [
 ];
 
 export const SECTION_TEMPLATES = {
-  intro: { id: "intro", label: "Intro", fullLabel: "Intro (เกริ่น 3D)", progKey: "intro", bars: 4, energy: 0.42, cutoffHz: 780, width: 0.85, color: "#64748b" },
+  intro: { id: "intro", label: "Intro", fullLabel: "Intro (เกริ่น 3D)", progKey: "intro", bars: 4, energy: 0.56, cutoffHz: 1650, width: 0.92, color: "#64748b" },
   verse: { id: "verse", label: "Verse", fullLabel: "Verse (เล่าเรื่อง)", progKey: "verse", bars: 8, energy: 0.66, cutoffHz: 1700, width: 0.98, color: "#3b82f6" },
   pre: { id: "pre", label: "Pre-Chorus", fullLabel: "Pre-Chorus (ไต่ระดับ)", progKey: "pre", bars: 4, energy: 0.80, cutoffHz: 3500, width: 1.08, color: "#8b5cf6" },
   chorus: { id: "chorus", label: "Chorus", fullLabel: "Chorus (ฮุก 3D)", progKey: "chorus", bars: 8, energy: 0.96, cutoffHz: 7400, width: 1.34, color: "#f97316" },
@@ -43,7 +43,7 @@ export const SECTION_TEMPLATES = {
 };
 
 export const SECTIONS_2026 = [
-  { id: "intro", label: "Intro", fullLabel: "Intro (เกริ่น 3D)", progKey: "intro", bars: 4, energy: 0.42, cutoffHz: 780, width: 0.85, color: "#64748b" },
+  { id: "intro", label: "Intro", fullLabel: "Intro (เกริ่น 3D)", progKey: "intro", bars: 4, energy: 0.56, cutoffHz: 1650, width: 0.92, color: "#64748b" },
   { id: "verse1", label: "Verse 1", fullLabel: "Verse 1 (เล่าเรื่อง)", progKey: "verse", bars: 8, energy: 0.64, cutoffHz: 1550, width: 0.96, color: "#3b82f6" },
   { id: "pre1", label: "Pre-Chorus", fullLabel: "Pre-Chorus (ไต่ระดับ)", progKey: "pre", bars: 4, energy: 0.80, cutoffHz: 3500, width: 1.08, color: "#8b5cf6" },
   { id: "chorus1", label: "Chorus 1", fullLabel: "Chorus 1 (ฮุก 3D)", progKey: "chorus", bars: 8, energy: 0.96, cutoffHz: 7200, width: 1.32, color: "#f97316" },
@@ -474,12 +474,15 @@ export function compose2026Song({ prompt = "", genreId = null, keyRoot = null, b
     }
 
     // 5. Modern Sub-808 / Reese Bass
-    if ((sec.id !== "intro" || barInSec >= 3) && sec.id !== "outro") {
+    if (sec.id !== "outro") {
+      const isSoftIntro = sec.id === "intro" && barInSec < 2;
       const bRoot = clampMidi(28 + chord.bassPc + (chord.bassPc < 4 ? 12 : 0), 28, 43);
       const bOct = clampMidi(bRoot + 12, 36, 54);
       const bApproach = clampMidi(28 + nextChord.bassPc + (nextChord.bassPc < 4 ? 12 : 0), 28, 43) + (rngDrum() < 0.5 ? -1 : 2);
       let bEvents =
-        sec.id === "bridge" || sec.id === "breakdown"
+        isSoftIntro
+          ? [{ b: 0, d: beatsPerBar - 0.35, m: bRoot, glide: false }]
+          : sec.id === "bridge" || sec.id === "breakdown"
           ? [{ b: 0, d: beatsPerBar - 0.3, m: bRoot, glide: false }]
           : beatsPerBar === 3
             ? [
@@ -602,9 +605,12 @@ export function compose2026Song({ prompt = "", genreId = null, keyRoot = null, b
     };
 
     if (sec.id === "intro" && barInSec < 2) {
+      addDrum("kick", 0, 0.56, 0);
+      if (beatsPerBar >= 4) addDrum("kick", 2, 0.42, 0);
       for (let b = 0; b < beatsPerBar; b++) {
-        addDrum("shaker", b, 0.42, b % 2 === 0 ? -0.35 : 0.35);
-        if (b === 1 || b === 3) addDrum("rim", b, 0.46, 0.15);
+        addDrum("shaker", b, 0.46, b % 2 === 0 ? -0.35 : 0.35);
+        addDrum("chat", b + 0.5, 0.34, b % 2 === 0 ? 0.28 : -0.28);
+        if (b === 1 || b === 3) addDrum("rim", b, 0.52, 0.15);
       }
     } else if ((sec.id === "bridge" || sec.id === "breakdown") && barInSec < 3) {
       addDrum("kick", 0, 0.65, 0);
